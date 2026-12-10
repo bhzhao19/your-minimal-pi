@@ -1,15 +1,15 @@
 /**
- * Preset Extension
+ * Agent Extension
  *
- * Allows defining named presets that configure model, thinking level, tools,
- * and system prompt instructions. Presets are defined in JSON config files
- * and can be activated via CLI flag, /preset command, or Shift+Tab to cycle.
+ * Allows defining named agents that configure model, thinking level, tools,
+ * and system prompt instructions. Agents are defined in JSON config files
+ * and can be activated via CLI flag, /agent command, or Shift+Tab to cycle.
  *
  * Config files (merged, project takes precedence):
- * - ~/.pi/agent/presets.json (global)
- * - <cwd>/.pi/presets.json (project-local)
+ * - ~/.pi/agent/agents.json (global)
+ * - <cwd>/.pi/agents.json (project-local)
  *
- * Example presets.json:
+ * Example agents.json:
  * ```json
  * {
  *   "plan": {
@@ -17,7 +17,7 @@
  *     "model": "gpt-5.2-codex",
  *     "thinkingLevel": "high",
  *     "tools": ["read", "grep", "find", "ls"],
- *     "instructions": "You are in PLANNING MODE. Your job is to deeply understand the problem and create a detailed implementation plan.\n\nRules:\n- DO NOT make any changes. You cannot edit or write files.\n- Read files IN FULL (no offset/limit) to get complete context. Partial reads miss critical details.\n- Explore thoroughly: grep for related code, find similar patterns, understand the architecture.\n- Ask clarifying questions if requirements are ambiguous. Do not assume.\n- Identify risks, edge cases, and dependencies before proposing solutions.\n\nOutput:\n- Create a structured plan with numbered steps.\n- For each step: what to change, why, and potential risks.\n- List files that will be modified.\n- Note any tests that should be added or updated.\n\nWhen done, ask the user if they want you to:\n1. Write the plan to a markdown file (e.g., PLAN.md)\n2. Create a GitHub issue with the plan\n3. Proceed to implementation (they should switch to 'implement' preset)"
+ *     "instructions": "You are in PLANNING MODE. Your job is to deeply understand the problem and create a detailed implementation plan.\n\nRules:\n- DO NOT make any changes. You cannot edit or write files.\n- Read files IN FULL (no offset/limit) to get complete context. Partial reads miss critical details.\n- Explore thoroughly: grep for related code, find similar patterns, understand the architecture.\n- Ask clarifying questions if requirements are ambiguous. Do not assume.\n- Identify risks, edge cases, and dependencies before proposing solutions.\n\nOutput:\n- Create a structured plan with numbered steps.\n- For each step: what to change, why, and potential risks.\n- List files that will be modified.\n- Note any tests that should be added or updated.\n\nWhen done, ask the user if they want you to:\n1. Write the plan to a markdown file (e.g., PLAN.md)\n2. Create a GitHub issue with the plan\n3. Proceed to implementation (they should switch to 'implement' agent)"
  *   },
  *   "implement": {
  *     "provider": "anthropic",
@@ -30,12 +30,12 @@
  * ```
  *
  * Usage:
- * - `pi --preset plan` - start with plan preset
- * - `/preset` - show selector to switch presets mid-session
- * - `/preset implement` - switch to implement preset directly
- * - `Shift+Tab` - cycle through presets
+ * - `pi --agent plan` - start with plan agent
+ * - `/agent` - show selector to switch agents mid-session
+ * - `/agent implement` - switch to implement agent directly
+ * - `Shift+Tab` - cycle through agents
  *
- * CLI flags always override preset values.
+ * CLI flags always override agent values.
  */
 
 import { existsSync, readFileSync } from "node:fs";
@@ -64,38 +64,27 @@ interface PresetsConfig {
 }
 
 /**
- * Load presets from config files.
- * Project-local presets override global presets with the same name.
+ * Load agents from config files.
+ * Project-local agents override global agents with the same name.
+ * Legacy `presets.json` files are still read as a fallback (agents.json wins on conflicts).
  */
 function loadPresets(cwd: string): PresetsConfig {
-	const globalPath = join(getAgentDir(), "presets.json");
-	const projectPath = join(cwd, CONFIG_DIR_NAME, "presets.json");
-
-	let globalPresets: PresetsConfig = {};
-	let projectPresets: PresetsConfig = {};
-
-	// Load global presets
-	if (existsSync(globalPath)) {
+	const readAgentsFile = (path: string): PresetsConfig => {
+		if (!existsSync(path)) return {};
 		try {
-			const content = readFileSync(globalPath, "utf-8");
-			globalPresets = JSON.parse(content);
+			return JSON.parse(readFileSync(path, "utf-8"));
 		} catch (err) {
-			console.error(`Failed to load global presets from ${globalPath}: ${err}`);
+			console.error(`Failed to load agents from ${path}: ${err}`);
+			return {};
 		}
-	}
+	};
 
-	// Load project presets
-	if (existsSync(projectPath)) {
-		try {
-			const content = readFileSync(projectPath, "utf-8");
-			projectPresets = JSON.parse(content);
-		} catch (err) {
-			console.error(`Failed to load project presets from ${projectPath}: ${err}`);
-		}
-	}
-
-	// Merge (project overrides global)
-	return { ...globalPresets, ...projectPresets };
+	return {
+		...readAgentsFile(join(getAgentDir(), "presets.json")),
+		...readAgentsFile(join(getAgentDir(), "agents.json")),
+		...readAgentsFile(join(cwd, CONFIG_DIR_NAME, "presets.json")),
+		...readAgentsFile(join(cwd, CONFIG_DIR_NAME, "agents.json")),
+	};
 }
 
 interface OriginalState {
@@ -206,7 +195,7 @@ function allStepsComplete(message: string): boolean {
 	);
 }
 
-export default function presetExtension(pi: ExtensionAPI) {
+export default function agentExtension(pi: ExtensionAPI) {
 	let presets: PresetsConfig = {};
 	let activePresetName: string | undefined;
 	let activePreset: Preset | undefined;
@@ -215,9 +204,9 @@ export default function presetExtension(pi: ExtensionAPI) {
 	let executingPlan = false;
 	let todosWidgetHidden = false;
 
-	// Register --preset CLI flag
-	pi.registerFlag("preset", {
-		description: "Preset configuration to use",
+	// Register --agent CLI flag
+	pi.registerFlag("agent", {
+		description: "Agent configuration to use",
 		type: "string",
 	});
 
@@ -265,10 +254,10 @@ export default function presetExtension(pi: ExtensionAPI) {
 			if (model) {
 				const success = await pi.setModel(model);
 				if (!success) {
-					ctx.ui.notify(`Preset "${name}": No API key for ${preset.provider}/${preset.model}`, "warning");
+					ctx.ui.notify(`Agent "${name}": No API key for ${preset.provider}/${preset.model}`, "warning");
 				}
 			} else {
-				ctx.ui.notify(`Preset "${name}": Model ${preset.provider}/${preset.model} not found`, "warning");
+				ctx.ui.notify(`Agent "${name}": Model ${preset.provider}/${preset.model} not found`, "warning");
 			}
 		}
 
@@ -284,7 +273,7 @@ export default function presetExtension(pi: ExtensionAPI) {
 			const invalidTools = preset.tools.filter((t) => !allToolNames.includes(t));
 
 			if (invalidTools.length > 0) {
-				ctx.ui.notify(`Preset "${name}": Unknown tools: ${invalidTools.join(", ")}`, "warning");
+				ctx.ui.notify(`Agent "${name}": Unknown tools: ${invalidTools.join(", ")}`, "warning");
 			}
 
 			if (validTools.length > 0) {
@@ -341,7 +330,7 @@ export default function presetExtension(pi: ExtensionAPI) {
 
 		if (presetNames.length === 0) {
 			ctx.ui.notify(
-				`No presets defined. Add presets to ${join(getAgentDir(), "presets.json")} or ${join(ctx.cwd, CONFIG_DIR_NAME, "presets.json")}`,
+				`No agents defined. Add agents to ${join(getAgentDir(), "agents.json")} or ${join(ctx.cwd, CONFIG_DIR_NAME, "agents.json")}`,
 				"warning",
 			);
 			return;
@@ -363,7 +352,7 @@ export default function presetExtension(pi: ExtensionAPI) {
 			container.addChild(new DynamicBorder((str) => theme.fg("accent", str)));
 
 			// Header
-			container.addChild(new Text(theme.fg("accent", theme.bold("Select Preset"))));
+			container.addChild(new Text(theme.fg("accent", theme.bold("Select Agent"))));
 
 			// SelectList with themed styling
 			const selectList = new SelectList(items, Math.min(items.length, 10), {
@@ -405,7 +394,7 @@ export default function presetExtension(pi: ExtensionAPI) {
 		const preset = presets[result];
 		if (preset) {
 			await applyPreset(result, preset, ctx);
-			ctx.ui.notify(`Preset "${result}" activated`, "info");
+			ctx.ui.notify(`Agent "${result}" activated`, "info");
 			updateStatus(ctx);
 		}
 	}
@@ -415,14 +404,14 @@ export default function presetExtension(pi: ExtensionAPI) {
 	 */
 	function updateStatus(ctx: ExtensionContext) {
 		if (activePresetName) {
-			let label = `preset:${activePresetName}`;
+			let label = `agent:${activePresetName}`;
 			if (executingPlan && todoItems.length > 0) {
 				const completed = todoItems.filter((t) => t.completed).length;
 				label += ` 📋 ${completed}/${todoItems.length}`;
 			}
-			ctx.ui.setStatus("preset", ctx.ui.theme.fg("accent", label));
+			ctx.ui.setStatus("agent", ctx.ui.theme.fg("accent", label));
 		} else {
-			ctx.ui.setStatus("preset", undefined);
+			ctx.ui.setStatus("agent", undefined);
 		}
 
 		if (todoItems.length > 0 && !todosWidgetHidden) {
@@ -446,7 +435,7 @@ export default function presetExtension(pi: ExtensionAPI) {
 		const presetNames = getPresetOrder();
 		if (presetNames.length === 0) {
 			ctx.ui.notify(
-				`No presets defined. Add presets to ${join(getAgentDir(), "presets.json")} or ${join(ctx.cwd, CONFIG_DIR_NAME, "presets.json")}`,
+				`No agents defined. Add agents to ${join(getAgentDir(), "agents.json")} or ${join(ctx.cwd, CONFIG_DIR_NAME, "agents.json")}`,
 				"warning",
 			);
 			return;
@@ -461,20 +450,20 @@ export default function presetExtension(pi: ExtensionAPI) {
 		if (!preset) return;
 
 		await applyPreset(nextName, preset, ctx);
-		ctx.ui.notify(`Preset "${nextName}" activated`, "info");
+		ctx.ui.notify(`Agent "${nextName}" activated`, "info");
 		updateStatus(ctx);
 	}
 
 	pi.registerShortcut(Key.shift("tab"), {
-		description: "Cycle presets",
+		description: "Cycle agents",
 		handler: async (ctx) => {
 			await cyclePreset(ctx);
 		},
 	});
 
-	// Register /preset command
-	pi.registerCommand("preset", {
-		description: "Switch preset configuration",
+	// Register /agent command
+	pi.registerCommand("agent", {
+		description: "Switch agent configuration",
 		handler: async (args, ctx) => {
 			// If preset name provided, apply directly
 			if (args?.trim()) {
@@ -483,12 +472,12 @@ export default function presetExtension(pi: ExtensionAPI) {
 
 				if (!preset) {
 					const available = Object.keys(presets).join(", ") || "(none defined)";
-					ctx.ui.notify(`Unknown preset "${name}". Available: ${available}`, "error");
+					ctx.ui.notify(`Unknown agent "${name}". Available: ${available}`, "error");
 					return;
 				}
 
 				await applyPreset(name, preset, ctx);
-				ctx.ui.notify(`Preset "${name}" activated`, "info");
+				ctx.ui.notify(`Agent "${name}" activated`, "info");
 				updateStatus(ctx);
 				return;
 			}
@@ -525,7 +514,7 @@ export default function presetExtension(pi: ExtensionAPI) {
 				updateStatus(ctx);
 			}
 			if (todoItems.length === 0) {
-				ctx.ui.notify("No plan steps captured yet. Create a plan in the plan preset first.", "info");
+				ctx.ui.notify("No plan steps captured yet. Create a plan in the plan agent first.", "info");
 				return;
 			}
 			const list = todoItems
@@ -607,7 +596,7 @@ export default function presetExtension(pi: ExtensionAPI) {
 		persistPlanState();
 		updateStatus(ctx);
 		ctx.ui.notify(
-			`Plan captured: ${todoItems.length} step(s). Switch to the coding preset (Shift+Tab) to execute.`,
+			`Plan captured: ${todoItems.length} step(s). Switch to the coding agent (Shift+Tab) to execute.`,
 			"info",
 		);
 	});
@@ -617,23 +606,26 @@ export default function presetExtension(pi: ExtensionAPI) {
 		// Load presets from config files
 		presets = loadPresets(ctx.cwd);
 
-		// Check for --preset flag
-		const presetFlag = pi.getFlag("preset");
+		// Check for --agent flag
+		const presetFlag = pi.getFlag("agent");
 		if (typeof presetFlag === "string" && presetFlag) {
 			const preset = presets[presetFlag];
 			if (preset) {
 				await applyPreset(presetFlag, preset, ctx);
-				ctx.ui.notify(`Preset "${presetFlag}" activated`, "info");
+				ctx.ui.notify(`Agent "${presetFlag}" activated`, "info");
 			} else {
 				const available = Object.keys(presets).join(", ") || "(none defined)";
-				ctx.ui.notify(`Unknown preset "${presetFlag}". Available: ${available}`, "warning");
+				ctx.ui.notify(`Unknown agent "${presetFlag}". Available: ${available}`, "warning");
 			}
 		}
 
 		// Restore preset from session state
 		const entries = ctx.sessionManager.getEntries();
 		const presetEntry = entries
-			.filter((e: { type: string; customType?: string }) => e.type === "custom" && e.customType === "preset-state")
+			.filter(
+				(e: { type: string; customType?: string }) =>
+					e.type === "custom" && (e.customType === "agent-state" || e.customType === "preset-state"),
+			)
 			.pop() as { data?: { name: string } } | undefined;
 
 		if (presetEntry?.data?.name && !presetFlag) {
@@ -660,7 +652,7 @@ export default function presetExtension(pi: ExtensionAPI) {
 			executingPlan = false;
 		}
 
-		// Default to the coding preset on fresh sessions without a flag or restored state
+		// Default to the coding agent on fresh sessions without a flag or restored state
 		if (!activePresetName && !presetFlag && presets.coding) {
 			await applyPreset("coding", presets.coding, ctx);
 		}
@@ -671,7 +663,7 @@ export default function presetExtension(pi: ExtensionAPI) {
 	// Persist preset state
 	pi.on("turn_start", async () => {
 		if (activePresetName) {
-			pi.appendEntry("preset-state", { name: activePresetName });
+			pi.appendEntry("agent-state", { name: activePresetName });
 		}
 	});
 }

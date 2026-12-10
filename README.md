@@ -15,9 +15,9 @@ the files below into that device's `~/.pi/agent/` directory.
 |---|---|
 | `settings.json` | Global settings: default model/tools, builtin extensions excluded (`mcp`, `llama.cpp`, `codemode`, `tool-search`), compaction/retry/cache-warming/notices off, skill commands off, etc. |
 | `SYSTEM.md` | Minimal system prompt preamble (replaces pi's default preamble/tools/rules/docs sections). |
-| `presets.json` | `plan` / `coding` presets (tools + English instructions). |
-| `keybindings.json` | Disables `app.thinking.cycle` (Shift+Tab is reserved for presets). |
-| `extensions/preset.ts` | **Locally modified** copy of the official preset example: Shift+Tab cycles presets, no `(none)` state, fresh sessions default to `coding`, plus plan-step extraction / `[DONE:n]` tracking borrowed from the official plan-mode example. |
+| `agents.json` | `plan` / `coding` agents (tools + English instructions). |
+| `keybindings.json` | Disables `app.thinking.cycle` (Shift+Tab is reserved for agents). |
+| `extensions/agent.ts` | **Locally modified** copy of the official preset example: Shift+Tab cycles agents, no `(none)` state, fresh sessions default to `coding`, plus plan-step extraction / `[DONE:n]` tracking borrowed from the official plan-mode example. |
 | `extensions/questionnaire.ts` | Official example tool for multi-question clarifications. |
 | `extensions/tps.ts` | Official pi-repo dev extension; appends a TPS/token summary line after each turn. |
 
@@ -38,7 +38,7 @@ the files below into that device's `~/.pi/agent/` directory.
    subdirectory:
 
    ```sh
-   cp settings.json SYSTEM.md presets.json keybindings.json ~/.pi/agent/
+   cp settings.json SYSTEM.md agents.json keybindings.json ~/.pi/agent/
    cp extensions/*.ts ~/.pi/agent/extensions/
    ```
 
@@ -49,7 +49,7 @@ the files below into that device's `~/.pi/agent/` directory.
 ## Verify
 
 - Startup resource list shows the extensions; footer status shows
-  `preset:coding` by default.
+  `agent:coding` by default.
 - `Shift+Tab` cycles `coding` <-> `plan`; in `plan`, outputting a numbered
   `Plan:` list captures steps into a widget; switching to `coding` executes
   with `[DONE:n]` tracking. `/todos` shows captured steps.
