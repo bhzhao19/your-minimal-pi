@@ -38,5 +38,5 @@ for file in "${EXTENSIONS[@]}"; do
   restore_file "extensions/$file"
 done
 
-echo "Restored configuration from backup: $LATEST"
+echo "Uninstalled. Previous configuration restored from backup: $LATEST"
 echo "Restart pi or run /reload to load it."

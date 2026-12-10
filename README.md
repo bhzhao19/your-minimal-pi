@@ -27,12 +27,12 @@ it once:
 
 ```sh
 ./install.sh    # install this configuration into ~/.pi/agent/
-./restore.sh    # revert to the state before the last install
+./uninstall.sh  # uninstall, reverting to the state before the last install
 ```
 
 `install.sh` backs up any files it overwrites under
 `~/.pi/agent/.your-minimal-pi-backup/<timestamp>/` before copying. If this
-configuration is not for you, `restore.sh` puts those files back and removes
+configuration is not for you, `uninstall.sh` puts those files back and removes
 the files the install added.
 
 For `settings.json`, installation merges rather than replaces wholesale:
@@ -74,8 +74,8 @@ shipped settings do turn off the builtin `mcp`, `llama.cpp`, `codemode`, and
 
 ## What's in here
 
-- `install.sh` / `restore.sh` — install this configuration, or revert to the
-  state before the last install.
+- `install.sh` / `uninstall.sh` — install this configuration, or uninstall
+  it and revert to the state before the last install.
 - `settings.json` / `SYSTEM.md` — the minimal settings and prompt.
 - `agents.json` — the `plan` and `coding` definitions (tools + instructions).
 - `keybindings.json` — unbinds thinking-level cycling so Shift+Tab is free.

@@ -91,4 +91,4 @@ done
 
 echo "Installed your-minimal-pi configuration into $TARGET"
 echo "Previous files (if any) backed up to: $BACKUP_DIR"
-echo "Restart pi or run /reload to load it. Run ./restore.sh to revert."
+echo "Restart pi or run /reload to load it. Run ./uninstall.sh to revert."
