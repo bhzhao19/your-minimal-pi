@@ -130,10 +130,29 @@ function cleanStepText(text: string): string {
 
 function extractTodoItems(message: string): TodoItem[] {
 	const items: TodoItem[] = [];
-	const headers = [...message.matchAll(/\*{0,2}Plan:\*{0,2}\s*\n/gi)];
+	// Allow a title after "Plan:" (e.g. "## Plan: My Plan"), not only a bare "Plan:" line.
+	const headers = [...message.matchAll(/\*{0,2}Plan:\*{0,2}[^\n]*\n/gi)];
 	if (headers.length === 0) return items;
 	const lastHeader = headers[headers.length - 1];
 	const planSection = message.slice((lastHeader.index ?? 0) + lastHeader[0].length);
+
+	// Prefer explicit step headings (e.g. "**Step 1: ...**" or "**第 1 步：...**") when
+	// present, so a short numbered goal list above the detailed steps is not
+	// mistaken for the steps themselves.
+	const headingPattern = /^\s*(?:\*\*)?(?:第\s*(\d+)\s*步|Step\s+(\d+))\s*(?:[:：.]\s*)?(?:\*\*)?\s*(.+)$/gim;
+	const headingMatches = [...planSection.matchAll(headingPattern)];
+	const matches = headingMatches.length >= 2 ? headingMatches : null;
+
+	if (matches) {
+		for (const match of matches) {
+			const text = match[3].trim().replace(/\*{1,2}$/, "").replace(/\*{1,2}/g, "").trim();
+			if (text.length > 3 && !text.startsWith("/") && !text.startsWith("-")) {
+				items.push({ step: items.length + 1, text, completed: false });
+			}
+		}
+		return items;
+	}
+
 	const numberedPattern = /^\s*(\d+)[.)]\s+(.+)$/gm;
 	for (const match of planSection.matchAll(numberedPattern)) {
 		const text = match[2].trim().replace(/\*{1,2}$/, "").trim();
@@ -158,6 +177,12 @@ function extractDoneSteps(message: string): number[] {
 	for (const match of message.matchAll(/\bStep\s*(\d+)\s+(?:is\s+)?(?:done|complete|completed|finished)\b/gi)) {
 		steps.push(Number(match[1]));
 	}
+	for (const match of message.matchAll(/\b(?:completed|finished)\s+step\s*(\d+)\b/gi)) {
+		steps.push(Number(match[1]));
+	}
+	for (const match of message.matchAll(/\bstep\s*(\d+)\s*(?:✅|☑)/gi)) {
+		steps.push(Number(match[1]));
+	}
 	return [...new Set(steps)];
 }
 
@@ -176,7 +201,7 @@ function markCompletedSteps(text: string, items: TodoItem[]): number {
 
 function allStepsComplete(message: string): boolean {
 	return (
-		/(?:all|every)\s+steps?\s+(?:are\s+|is\s+)?(?:done|complete|completed|finished)/i.test(message) ||
+		/(?:all|every)(?:\s+\d+)?\s+steps?\s+(?:are\s+|is\s+)?(?:done|complete|completed|finished)/i.test(message) ||
 		/\b(?:the\s+)?plan\s+(?:is\s+)?(?:complete|completed|done)\b/i.test(message)
 	);
 }

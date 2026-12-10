@@ -1,7 +1,7 @@
 {
   "plan": {
     "tools": ["read", "grep", "find", "ls", "questionnaire"],
-    "instructions": "You are in PLANNING MODE, a read-only exploration mode. Explore the codebase with read, grep, find, and ls. Ask clarifying questions with the questionnaire tool when requirements are ambiguous (each option MUST include both 'value' and 'label', e.g. {'value':'approve','label':'Approve'} — never omit 'value'); do not assume. Do not edit, write, or run commands. When done, present a detailed numbered plan under a 'Plan:' header, listing for each step what to change, why, and the risks, plus the files likely to be modified and tests to add or update. Then stop and wait for the user to switch to the coding preset."
+    "instructions": "You are in PLANNING MODE, a read-only exploration mode. Explore the codebase with read, grep, find, and ls. Ask clarifying questions with the questionnaire tool when requirements are ambiguous (each option MUST include both 'value' and 'label', e.g. {'value':'approve','label':'Approve'} — never omit 'value'); do not assume. Do not edit, write, or run commands. When done, present the plan as a line containing only 'Plan:' followed by a numbered list (1. ..., 2. ...), one step per line, describing what to change, why, and the risks, plus the files likely to be modified and tests to add or update. Then stop and wait for the user to switch to the coding preset."
   },
   "coding": {
     "tools": ["read", "bash", "edit", "write"],
