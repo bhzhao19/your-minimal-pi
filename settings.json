@@ -1,9 +1,6 @@
 {
   "lastChangelogVersion": "1.9.0",
-  "defaultProvider": "duanyan",
-  "defaultModel": "Sage-S2.1-Flash",
   "defaultThinkingLevel": "low",
-  "packages": [],
   "extensions": [
     "-builtin:mcp",
     "-builtin:llama.cpp",
@@ -15,12 +12,6 @@
     "bash",
     "edit",
     "write"
-  ],
-  "enabledModels": [
-    "google/gemini-3.1-flash-lite",
-    "duanyan/Sage-S2.1-Flash",
-    "duanyan/Sage-A1.5",
-    "duanyan/Atria-Dawn"
   ],
   "compaction": {
     "enabled": true

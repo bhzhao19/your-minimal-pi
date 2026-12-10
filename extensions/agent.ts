@@ -277,7 +277,12 @@ export default function agentExtension(pi: ExtensionAPI) {
 			}
 
 			if (validTools.length > 0) {
-				pi.setActiveTools(validTools);
+				// Only swap tools managed by presets (the union of every preset's tool
+				// list). Tools the user enabled from other extensions stay active;
+				// enabling them is the user's choice via their own settings/packages.
+				const managedTools = new Set(Object.values(presets).flatMap((p) => p.tools ?? []));
+				const preservedTools = pi.getActiveTools().filter((t) => !managedTools.has(t));
+				pi.setActiveTools([...new Set([...preservedTools, ...validTools])]);
 			}
 		}
 
