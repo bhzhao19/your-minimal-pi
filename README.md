@@ -22,6 +22,8 @@ setup keeps the surface small:
 
 ## Usage
 
+### Install
+
 On a new machine (pi 1.9.0 recommended), after installing pi and starting
 it once:
 
@@ -31,35 +33,44 @@ it once:
 ```
 
 `install.sh` backs up any files it overwrites under
-`~/.pi/agent/.your-minimal-pi-backup/<timestamp>/` before copying. If this
-configuration is not for you, `uninstall.sh` puts those files back and removes
-the files the install added.
+`~/.pi/agent/.your-minimal-pi-backup/<timestamp>/` before copying; if this
+configuration is not for you, `uninstall.sh` puts those files back and
+removes the files the install added. For `settings.json` it merges rather
+than replacing wholesale: repo values win, except an existing target's
+`defaultProvider`, `defaultModel`, `enabledModels`, `packages`, and
+`defaultTools`, plus its custom extension entries, which are preserved — the
+shipped `settings.json` therefore intentionally omits provider/model/package
+selection, so each machine keeps its own. Authenticate providers yourself
+(`pi auth` or environment keys) and recreate any custom providers in
+`~/.pi/agent/models.json`; neither file is in this repo, by design.
 
-For `settings.json`, installation merges rather than replaces wholesale:
-values from this repo win, except an existing target's `defaultProvider`,
-`defaultModel`, `enabledModels`, `packages`, and `defaultTools`, plus its
-custom extension entries, which are preserved. The shipped
-`settings.json` therefore intentionally omits provider/model/package
-selection — each machine keeps its own.
+### Command line
 
-Then authenticate providers yourself (`pi auth` or environment keys) and
-recreate any custom providers in `~/.pi/agent/models.json` — neither file is
-in this repo, by design.
+```sh
+pi                      # fresh session, starts in the coding agent
+pi --agent plan         # start in the plan agent
+pi --agent coding       # start in the coding agent
+```
 
-Once running:
+In-session:
 
-- A fresh session starts in the `coding` agent (shown in the footer status).
-- **Shift+Tab** toggles between `coding` and `plan`. You can also use
-  `/agent`, `/agent plan`, or start with `pi --agent plan`.
-- In `plan` (5 tools), the agent only explores
-  (read/grep/find/ls/questionnaire), asks clarifying questions when needed,
-  and ends with a numbered `Plan:` list.
-  The steps appear as a one-line summary widget; `/todos` lists them,
-  `/todos hide|show` toggles the widget, `/todos clear` resets tracking.
-- Switch back to `coding` (4 tools) to execute the plan: remaining steps
-  are injected each turn, progress is reported as `[DONE:n]`, and tracking clears itself
-  when every step is done.
-- After each turn, `tps.ts` appends a `TPS x.x tok/s. out ..., in ...` line.
+- **Shift+Tab** — toggle between `coding` and `plan`
+- `/agent` — open the selector; `/agent plan` / `/agent coding` — switch directly
+- `/todos` — list the captured plan steps
+- `/todos hide` / `/todos show` — toggle the one-line widget
+- `/todos clear` — reset plan tracking manually
+
+### Typical flow
+
+1. Start with `pi --agent plan` and give it the task. It explores read-only,
+   asks clarifying questions via the questionnaire when needed, and ends
+   with a numbered `Plan:` list.
+2. A one-line widget appears (`Plan captured: N step(s) ...`).
+3. Press **Shift+Tab** to switch to `coding`, then confirm execution.
+   Remaining steps are injected each turn; each finished step is reported
+   as `[DONE:n]` and the widget shows progress.
+4. When every step is done, tracking clears itself. After each turn,
+   `tps.ts` appends a `TPS x.x tok/s. out ..., in ...` line.
 
 ## Compatibility with other extensions
 
