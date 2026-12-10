@@ -500,9 +500,18 @@ export default function presetExtension(pi: ExtensionAPI) {
 
 	// Show captured plan steps
 	pi.registerCommand("todos", {
-		description: "Show captured plan steps and progress (/todos hide|show toggles the widget)",
+		description: "Show captured plan steps and progress (/todos hide|show toggles the widget, /todos clear resets tracking)",
 		handler: async (args, ctx) => {
 			const arg = args?.trim().toLowerCase();
+			if (arg === "clear") {
+				todoItems = [];
+				executingPlan = false;
+				todosWidgetHidden = false;
+				persistPlanState();
+				updateStatus(ctx);
+				ctx.ui.notify("Plan todos cleared.", "info");
+				return;
+			}
 			if (arg === "hide") {
 				todosWidgetHidden = true;
 				if (todoItems.length > 0) persistPlanState();
