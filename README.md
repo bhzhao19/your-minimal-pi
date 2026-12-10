@@ -1,63 +1,59 @@
-# pi_config
+# your-minimal-pi
 
-Personal pi (earendil-works/pi) configuration snapshot, mirrored from
-`~/.pi/agent/` on the source machine. Restore on another device by copying
-the files below into that device's `~/.pi/agent/` directory.
+A minimal configuration for [pi](https://github.com/earendil-works/pi)
+(1.9.0): a one-line system prompt, only the tools you actually need, and two
+switchable working identities — `coding` for implementation and `plan` for
+read-only exploration.
 
-## Version
+## Why
 
-- pi: **1.9.0** (the bundled extensions use 1.9.0 APIs; a different pi
-  version may need re-verification)
+Stock pi ships a long default system prompt (tool docs, rules, and harness
+docs injected on every request) and several builtin extensions most users
+never touch. For everyday coding tasks that is mostly noise and tokens. This
+setup keeps the surface small:
 
-## Files
+- one-line system prompt instead of pi's default preamble/tools/rules/docs;
+- builtin `mcp`, `llama.cpp`, `codemode`, and `tool-search` extensions off;
+- four default tools (`read`, `bash`, `edit`, `write`);
+- retries, cache warming, telemetry, and startup notices off;
+- credentials, sessions, and runtime caches are never committed.
 
-| File | Purpose |
-|---|---|
-| `settings.json` | Global settings: default model/tools, builtin extensions excluded (`mcp`, `llama.cpp`, `codemode`, `tool-search`), compaction/retry/cache-warming/notices off, skill commands off, etc. |
-| `SYSTEM.md` | Minimal system prompt preamble (replaces pi's default preamble/tools/rules/docs sections). |
-| `agents.json` | `plan` / `coding` agents (tools + English instructions). |
-| `keybindings.json` | Disables `app.thinking.cycle` (Shift+Tab is reserved for agents). |
-| `extensions/agent.ts` | **Locally modified** copy of the official preset example: Shift+Tab cycles agents, no `(none)` state, fresh sessions default to `coding`, plus plan-step extraction / `[DONE:n]` tracking borrowed from the official plan-mode example. |
-| `extensions/questionnaire.ts` | Official example tool for multi-question clarifications. |
-| `extensions/tps.ts` | Official pi-repo dev extension; appends a TPS/token summary line after each turn. |
+## Usage
 
-## Not included (by design)
+Restore on a new machine (pi 1.9.0 recommended):
 
-- `auth.json` — credentials; log in separately on each device.
-- `models.json` — contains provider definitions and literal API keys on the
-  source machine. Recreate the `duanyan` (and other) providers on the target
-  device, or copy a redacted version with environment-variable references.
-- `sessions/`, `install/`, `npm/`, `models-store.json`, `bin/` — runtime
-  state / caches, regenerated automatically.
+```sh
+# after installing pi and starting it once so ~/.pi/agent/ exists
+cp settings.json SYSTEM.md agents.json keybindings.json ~/.pi/agent/
+cp extensions/*.ts ~/.pi/agent/extensions/
+```
 
-## Restore on a new device
+Then authenticate providers yourself (`pi auth` or environment keys) and
+recreate any custom providers in `~/.pi/agent/models.json` — neither file is
+in this repo, by design.
 
-1. Install pi 1.9.0 and start it once so `~/.pi/agent/` exists.
-   Back up any existing `~/.pi/agent/settings.json` first.
-2. Copy this repo's files into `~/.pi/agent/`, preserving the `extensions/`
-   subdirectory:
+Once running:
 
-   ```sh
-   cp settings.json SYSTEM.md agents.json keybindings.json ~/.pi/agent/
-   cp extensions/*.ts ~/.pi/agent/extensions/
-   ```
+- A fresh session starts in the `coding` agent (shown in the footer status).
+- **Shift+Tab** toggles between `coding` and `plan`. You can also use
+  `/agent`, `/agent plan`, or start with `pi --agent plan`.
+- In `plan`, the agent only explores (read/grep/find/ls/questionnaire), asks
+  clarifying questions when needed, and ends with a numbered `Plan:` list.
+  The steps appear as a one-line summary widget; `/todos` lists them,
+  `/todos hide|show` toggles the widget, `/todos clear` resets tracking.
+- Switch back to `coding` to execute the plan: remaining steps are injected
+  each turn, progress is reported as `[DONE:n]`, and tracking clears itself
+  when every step is done.
+- After each turn, `tps.ts` appends a `TPS x.x tok/s. out ..., in ...` line.
 
-3. Authenticate providers (`pi auth` or environment API keys) and recreate
-   custom providers in `~/.pi/agent/models.json` if needed.
-4. Restart pi (or run `/reload` in an open session).
+## What's in here
 
-## Verify
-
-- Startup resource list shows the extensions; footer status shows
-  `agent:coding` by default.
-- `Shift+Tab` cycles `coding` <-> `plan`; in `plan`, outputting a numbered
-  `Plan:` list captures steps into a widget; switching to `coding` executes
-  with `[DONE:n]` tracking. `/todos` shows captured steps.
-- After a turn, a `TPS x.x tok/s. out ...` line appears (from `tps.ts`).
-- Questionnaire calls include both `value` and `label` per option.
-
-## Updating this repo
-
-After changing anything under `~/.pi/agent/` on the source machine, copy the
-changed files here, review the diff (`git diff`), and commit. Never commit
-`auth.json` or a `models.json` containing literal API keys.
+- `settings.json` / `SYSTEM.md` — the minimal settings and prompt.
+- `agents.json` — the `plan` and `coding` definitions (tools + instructions).
+- `keybindings.json` — unbinds thinking-level cycling so Shift+Tab is free.
+- `extensions/agent.ts` — locally modified official preset example: agent
+  switching, no `(none)` state, coding by default, and plan-step
+  extraction/progress tracking borrowed from the official plan-mode example.
+- `extensions/questionnaire.ts` — structured clarifying-question tool
+  (plan agent only).
+- `extensions/tps.ts` — per-turn token/TPS summary line.
