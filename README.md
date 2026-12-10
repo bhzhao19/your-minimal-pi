@@ -22,13 +22,18 @@ setup keeps the surface small:
 
 ## Usage
 
-Restore on a new machine (pi 1.9.0 recommended):
+On a new machine (pi 1.9.0 recommended), after installing pi and starting
+it once:
 
 ```sh
-# after installing pi and starting it once so ~/.pi/agent/ exists
-cp settings.json SYSTEM.md agents.json keybindings.json ~/.pi/agent/
-cp extensions/*.ts ~/.pi/agent/extensions/
+./install.sh    # install this configuration into ~/.pi/agent/
+./restore.sh    # revert to the state before the last install
 ```
+
+`install.sh` backs up any files it overwrites under
+`~/.pi/agent/.your-minimal-pi-backup/<timestamp>/` before copying. If this
+configuration is not for you, `restore.sh` puts those files back and removes
+the files the install added.
 
 Then authenticate providers yourself (`pi auth` or environment keys) and
 recreate any custom providers in `~/.pi/agent/models.json` — neither file is
@@ -51,6 +56,8 @@ Once running:
 
 ## What's in here
 
+- `install.sh` / `restore.sh` — install this configuration, or revert to the
+  state before the last install.
 - `settings.json` / `SYSTEM.md` — the minimal settings and prompt.
 - `agents.json` — the `plan` and `coding` definitions (tools + instructions).
 - `keybindings.json` — unbinds thinking-level cycling so Shift+Tab is free.
