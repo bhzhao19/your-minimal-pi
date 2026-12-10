@@ -1,0 +1,14 @@
+# Secrets — never commit real credentials
+auth.json
+models.json
+
+# Runtime state and generated files
+models-store.json
+sessions/
+install/
+npm/
+bin/
+
+# Misc
+*.log
+.DS_Store

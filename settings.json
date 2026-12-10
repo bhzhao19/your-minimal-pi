@@ -1,0 +1,73 @@
+{
+  "lastChangelogVersion": "1.9.0",
+  "defaultProvider": "duanyan",
+  "defaultModel": "Sage-S2.1-Flash",
+  "defaultThinkingLevel": "low",
+  "packages": [],
+  "extensions": [
+    "-builtin:mcp",
+    "-builtin:llama.cpp",
+    "-builtin:codemode",
+    "-builtin:tool-search"
+  ],
+  "defaultTools": [
+    "read",
+    "bash",
+    "edit",
+    "write"
+  ],
+  "enabledModels": [
+    "google/gemini-3.1-flash-lite",
+    "duanyan/Sage-S2.1-Flash",
+    "duanyan/Sage-A1.5",
+    "duanyan/Atria-Dawn"
+  ],
+  "compaction": {
+    "enabled": true
+  },
+  "branchSummary": {
+    "skipPrompt": true
+  },
+  "cacheWarming": "off",
+  "retry": {
+    "enabled": false
+  },
+  "enableInstallTelemetry": false,
+  "enableSkillCommands": false,
+  "outputPad": 0,
+  "autocompleteMaxVisible": 3,
+  "terminal": {
+    "showTerminalProgress": false,
+    "showImages": false
+  },
+  "steeringMode": "one-at-a-time",
+  "transport": "auto",
+  "hideThinkingBlock": false,
+  "quietStartup": "header",
+  "tuiMode": "fullscreen",
+  "theme": "system",
+  "notices": {
+    "cacheMisses": false,
+    "cacheWarming": false,
+    "compactionCosts": false,
+    "reasoningDrops": false
+  },
+  "images": {
+    "autoResize": true
+  },
+  "editorPaddingX": 0,
+  "markdown": {
+    "mermaid": "final"
+  },
+  "httpIdleTimeoutMs": 300000,
+  "collapseChangelog": true,
+  "defaultProjectTrust": "ask",
+  "doubleEscapeAction": "tree",
+  "treeFilterMode": "default",
+  "warnings": {
+    "anthropicExtraUsage": true
+  },
+  "fullscreenExitOutput": "resume-hint",
+  "fullscreenScrollbar": "always",
+  "fullscreenWheelScrollLines": "auto"
+}

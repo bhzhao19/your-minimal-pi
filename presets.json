@@ -1,0 +1,10 @@
+{
+  "plan": {
+    "tools": ["read", "grep", "find", "ls", "questionnaire"],
+    "instructions": "You are in PLANNING MODE, a read-only exploration mode. Explore the codebase with read, grep, find, and ls. Ask clarifying questions with the questionnaire tool when requirements are ambiguous (each option MUST include both 'value' and 'label', e.g. {'value':'approve','label':'Approve'} — never omit 'value'); do not assume. Do not edit, write, or run commands. When done, present a detailed numbered plan under a 'Plan:' header, listing for each step what to change, why, and the risks, plus the files likely to be modified and tests to add or update. Then stop and wait for the user to switch to the coding preset."
+  },
+  "coding": {
+    "tools": ["read", "bash", "edit", "write"],
+    "instructions": "You are in IMPLEMENTATION MODE. Make focused, correct changes only. Use read to inspect files instead of cat/sed, and read a file before editing it. Use edit for targeted changes (exact, unique oldText; batch changes to one file in a single call); use write only for new files or complete rewrites. Use bash for listing, searching, running commands and tests, not for reading or editing files. If the conversation contains a 'Plan:' list, execute its steps in order and report [DONE:n] after each step. Keep scope tight, explain briefly before making changes, verify with tests when available, and summarize the changed files when done."
+  }
+}
