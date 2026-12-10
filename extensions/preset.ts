@@ -213,6 +213,7 @@ export default function presetExtension(pi: ExtensionAPI) {
 	let originalState: OriginalState | undefined;
 	let todoItems: TodoItem[] = [];
 	let executingPlan = false;
+	let todosWidgetHidden = false;
 
 	// Register --preset CLI flag
 	pi.registerFlag("preset", {
@@ -242,7 +243,7 @@ export default function presetExtension(pi: ExtensionAPI) {
 	}
 
 	function persistPlanState(): void {
-		pi.appendEntry("plan-todos", { todos: todoItems, executing: executingPlan });
+		pi.appendEntry("plan-todos", { todos: todoItems, executing: executingPlan, hidden: todosWidgetHidden });
 	}
 
 	/**
@@ -424,14 +425,14 @@ export default function presetExtension(pi: ExtensionAPI) {
 			ctx.ui.setStatus("preset", undefined);
 		}
 
-		if (todoItems.length > 0) {
-			const lines = todoItems.map((item) => {
-				const text = item.text.length > 60 ? `${item.text.slice(0, 57)}...` : item.text;
-				return item.completed
-					? ctx.ui.theme.fg("success", "☑ ") + ctx.ui.theme.fg("muted", text)
-					: ctx.ui.theme.fg("dim", "☐ ") + text;
-			});
-			ctx.ui.setWidget("plan-todos", lines);
+		if (todoItems.length > 0 && !todosWidgetHidden) {
+			// Keep the widget to a single summary line; the full step list is
+			// available via /todos on demand instead of reflowing the screen.
+			const completedCount = todoItems.filter((t) => t.completed).length;
+			const summary = executingPlan
+				? `📋 Plan ${completedCount}/${todoItems.length} done — /todos for details`
+				: `📋 Plan captured: ${todoItems.length} step(s) — switch to coding to execute`;
+			ctx.ui.setWidget("plan-todos", [summary]);
 		} else {
 			ctx.ui.setWidget("plan-todos", undefined);
 		}
@@ -499,8 +500,21 @@ export default function presetExtension(pi: ExtensionAPI) {
 
 	// Show captured plan steps
 	pi.registerCommand("todos", {
-		description: "Show captured plan steps and progress",
-		handler: async (_args, ctx) => {
+		description: "Show captured plan steps and progress (/todos hide|show toggles the widget)",
+		handler: async (args, ctx) => {
+			const arg = args?.trim().toLowerCase();
+			if (arg === "hide") {
+				todosWidgetHidden = true;
+				if (todoItems.length > 0) persistPlanState();
+				updateStatus(ctx);
+				ctx.ui.notify("Plan todo widget hidden. Use /todos show to display it again.", "info");
+				return;
+			}
+			if (arg === "show") {
+				todosWidgetHidden = false;
+				if (todoItems.length > 0) persistPlanState();
+				updateStatus(ctx);
+			}
 			if (todoItems.length === 0) {
 				ctx.ui.notify("No plan steps captured yet. Create a plan in the plan preset first.", "info");
 				return;
@@ -580,6 +594,7 @@ export default function presetExtension(pi: ExtensionAPI) {
 
 		todoItems = extracted;
 		executingPlan = false;
+		todosWidgetHidden = false;
 		persistPlanState();
 		updateStatus(ctx);
 		ctx.ui.notify(
@@ -624,10 +639,11 @@ export default function presetExtension(pi: ExtensionAPI) {
 		// Restore captured plan steps and execution state
 		const planEntry = entries
 			.filter((e: { type: string; customType?: string }) => e.type === "custom" && e.customType === "plan-todos")
-			.pop() as { data?: { todos?: TodoItem[]; executing?: boolean } } | undefined;
+			.pop() as { data?: { todos?: TodoItem[]; executing?: boolean; hidden?: boolean } } | undefined;
 		if (planEntry?.data) {
 			todoItems = planEntry.data.todos ?? [];
 			executingPlan = planEntry.data.executing ?? false;
+			todosWidgetHidden = planEntry.data.hidden ?? false;
 		}
 		if (activePresetName === "coding" && todoItems.some((t) => !t.completed)) {
 			executingPlan = true;
