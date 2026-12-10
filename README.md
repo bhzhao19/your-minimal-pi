@@ -1,9 +1,9 @@
 # your-minimal-pi
 
 A minimal configuration for [pi](https://github.com/earendil-works/pi)
-(1.9.0): a one-line system prompt, only the tools you actually need, and two
-switchable working identities — `coding` for implementation and `plan` for
-read-only exploration.
+(1.9.0): a one-line system prompt and two switchable working identities —
+`coding` for implementation (4 tools) and `plan` for read-only exploration
+(5 tools).
 
 ## Why
 
@@ -14,7 +14,9 @@ setup keeps the surface small:
 
 - one-line system prompt instead of pi's default preamble/tools/rules/docs;
 - builtin `mcp`, `llama.cpp`, `codemode`, and `tool-search` extensions off;
-- four default tools (`read`, `bash`, `edit`, `write`);
+- a small tool surface: 4 tools in `coding` (`read`, `bash`, `edit`,
+  `write`) and 5 read-only tools in `plan` (`read`, `grep`, `find`, `ls`,
+  `questionnaire`) — 8 distinct tools in total, never all active at once;
 - retries, cache warming, telemetry, and startup notices off;
 - credentials, sessions, and runtime caches are never committed.
 
@@ -37,12 +39,13 @@ Once running:
 - A fresh session starts in the `coding` agent (shown in the footer status).
 - **Shift+Tab** toggles between `coding` and `plan`. You can also use
   `/agent`, `/agent plan`, or start with `pi --agent plan`.
-- In `plan`, the agent only explores (read/grep/find/ls/questionnaire), asks
-  clarifying questions when needed, and ends with a numbered `Plan:` list.
+- In `plan` (5 tools), the agent only explores
+  (read/grep/find/ls/questionnaire), asks clarifying questions when needed,
+  and ends with a numbered `Plan:` list.
   The steps appear as a one-line summary widget; `/todos` lists them,
   `/todos hide|show` toggles the widget, `/todos clear` resets tracking.
-- Switch back to `coding` to execute the plan: remaining steps are injected
-  each turn, progress is reported as `[DONE:n]`, and tracking clears itself
+- Switch back to `coding` (4 tools) to execute the plan: remaining steps
+  are injected each turn, progress is reported as `[DONE:n]`, and tracking clears itself
   when every step is done.
 - After each turn, `tps.ts` appends a `TPS x.x tok/s. out ..., in ...` line.
 
