@@ -18,6 +18,9 @@ setup keeps the surface small:
   `write`) and 5 read-only tools in `plan` (`read`, `grep`, `find`, `ls`,
   `questionnaire`) — 8 distinct managed tools in total, swapped per agent;
 - retries, cache warming, telemetry, and startup notices off;
+- optional TinyFish-backed `websearch`/`webfetch` tools behind a single
+  `/web on|off` master switch (off by default, one API key, stored only in
+  `~/.pi/agent/web.json`);
 - credentials, sessions, and runtime caches are never committed.
 
 ## Usage
@@ -40,7 +43,11 @@ than replacing wholesale: repo values win, except an existing target's
 `defaultProvider`, `defaultModel`, `enabledModels`, `packages`, and
 `defaultTools`, plus its custom extension entries, which are preserved — the
 shipped `settings.json` therefore intentionally omits provider/model/package
-selection, so each machine keeps its own. Authenticate providers yourself
+selection, so each machine keeps its own. The TinyFish key for `websearch`/
+`webfetch` similarly lives outside the repo in `~/.pi/agent/web.json`
+(`{"enabled": bool, "apiKey": "..."}`, written with `0600` permissions);
+`install.sh` never creates or overwrites it, and `uninstall.sh` leaves it
+in place for you to delete manually. Authenticate providers yourself
 (`pi auth` or environment keys) and recreate any custom providers in
 `~/.pi/agent/models.json`; neither file is in this repo, by design.
 
@@ -59,6 +66,11 @@ In-session:
 - `/todos` — list the captured plan steps
 - `/todos hide` / `/todos show` — toggle the one-line widget
 - `/todos clear` — reset plan tracking manually
+- `/web` — show web tool status (switch, masked API key, active tools)
+- `/web on` / `/web off` — master switch for both `websearch` and `webfetch`
+- `/web key` — prompt to set the TinyFish API key; `/web key <value>` sets it
+  directly (the value lands in the transcript — prefer the prompt);
+  `/web key clear` removes the key and disables the web tools
 
 ### Typical flow
 
@@ -83,6 +95,14 @@ shipped settings do turn off the builtin `mcp`, `llama.cpp`, `codemode`, and
 `tool-search` extensions; if you use any of those, remove the matching
 `-builtin:` lines from your installed `settings.json` after installing.
 
+The `websearch`/`webfetch` tools work the same way: they are registered
+inactive and deliberately not listed in `agents.json`, so switching agents
+(Shift+Tab) preserves whatever state `/web on|off` set, instead of resetting
+it to a preset list. Their master switch is the persisted `enabled` flag in
+`~/.pi/agent/web.json`, and each call re-checks it — tools force-activated via
+`--tools`/`defaultTools` while the switch is off return an error rather than
+searching.
+
 ## What's in here
 
 - `install.sh` / `uninstall.sh` — install this configuration, or uninstall
@@ -96,3 +116,8 @@ shipped settings do turn off the builtin `mcp`, `llama.cpp`, `codemode`, and
 - `extensions/questionnaire.ts` — structured clarifying-question tool
   (plan agent only).
 - `extensions/tps.ts` — per-turn token/TPS summary line.
+- `extensions/web.ts` — TinyFish-backed `websearch` and `webfetch` tools
+  (`GET https://api.search.tinyfish.ai`, `POST https://api.fetch.tinyfish.ai`,
+  `X-API-Key` header) behind the `/web` command's master switch and single
+  API key stored in `~/.pi/agent/web.json`. Off by default; `webfetch` output
+  is capped at 30,000 characters per call.

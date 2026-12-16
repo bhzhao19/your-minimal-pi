@@ -1,6 +1,7 @@
 # Secrets — never commit real credentials
 auth.json
 models.json
+web.json
 
 # Runtime state and generated files
 models-store.json

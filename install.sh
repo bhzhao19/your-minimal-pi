@@ -8,7 +8,7 @@ TIMESTAMP="$(date +%Y%m%d%H%M%S)"
 BACKUP_DIR="$BACKUP_ROOT/$TIMESTAMP"
 
 FILES=(SYSTEM.md agents.json keybindings.json)
-EXTENSIONS=(agent.ts questionnaire.ts tps.ts)
+EXTENSIONS=(agent.ts questionnaire.ts tps.ts web.ts)
 
 mkdir -p "$TARGET/extensions" "$BACKUP_DIR/extensions"
 

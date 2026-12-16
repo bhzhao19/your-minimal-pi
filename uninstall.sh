@@ -5,7 +5,7 @@ TARGET="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
 BACKUP_ROOT="$TARGET/.your-minimal-pi-backup"
 
 FILES=(settings.json SYSTEM.md agents.json keybindings.json)
-EXTENSIONS=(agent.ts questionnaire.ts tps.ts)
+EXTENSIONS=(agent.ts questionnaire.ts tps.ts web.ts)
 
 if [[ ! -d "$BACKUP_ROOT" ]]; then
   echo "error: no installation backup found under $BACKUP_ROOT" >&2
@@ -39,4 +39,7 @@ for file in "${EXTENSIONS[@]}"; do
 done
 
 echo "Uninstalled. Previous configuration restored from backup: $LATEST"
+if [[ -e "$TARGET/web.json" ]]; then
+  echo "Note: $TARGET/web.json (TinyFish web tool config) was left untouched; delete it manually if you no longer need it."
+fi
 echo "Restart pi or run /reload to load it."
