@@ -32,13 +32,36 @@ it once:
 
 ```sh
 ./install.sh    # install this configuration into ~/.pi/agent/
-./uninstall.sh  # uninstall, reverting to the state before the last install
+./install.sh    # update: git pull, then re-run install.sh
+./uninstall.sh  # uninstall (see below for exactly what it removes)
 ```
 
 `install.sh` backs up any files it overwrites under
-`~/.pi/agent/.your-minimal-pi-backup/<timestamp>/` before copying; if this
-configuration is not for you, `uninstall.sh` puts those files back and
-removes the files the install added. For `settings.json` it merges rather
+`~/.pi/agent/.your-minimal-pi-backup/<timestamp>/` before copying, and
+records what it owns (installed version + per-file hashes) in
+`~/.pi/agent/.your-minimal-pi-state.json`. Re-running it after a `git pull`
+is the update path: files dropped from this config are removed from the
+target only if untouched since we installed them (a locally modified file
+is kept with a warning), and any wholesale-owned file
+(`SYSTEM.md`/`agents.json`/`keybindings.json`) that changed since the last
+install triggers a warning before being backed up and replaced.
+Extensions install into the namespaced
+`~/.pi/agent/extensions/your-minimal-pi/` directory (with a generated
+`package.json` declaring them) so their generic filenames cannot collide
+with extensions from other scripts; on the first run of the new installer,
+legacy flat copies in `~/.pi/agent/extensions/` are backed up and removed
+so old and new copies cannot both load. The state file needs `python3`;
+without it, installs degrade to plain backup-and-copy with a warning and no
+orphan/drift tracking. If this configuration is not for you,
+`uninstall.sh` first snapshots the current owned files to
+`~/.pi/agent/.your-minimal-pi-backup/.snapshots/<timestamp>/`, then removes
+only our namespaced extension files that are still exactly as installed
+(modified files and foreign files dropped into the namespace directory are
+left in place with a warning), and restores the shared files
+(`settings.json`, `SYSTEM.md`, `agents.json`, `keybindings.json`) wholesale
+from the latest install backup — the state before the last install — after
+warning about any that changed since they were installed. It does not
+delete `web.json` (see below). For `settings.json` it merges rather
 than replacing wholesale: repo values win, except an existing target's
 `defaultProvider`, `defaultModel`, `enabledModels`, `packages`, and
 `defaultTools`, plus its custom extension entries, which are preserved — the
@@ -105,8 +128,10 @@ searching.
 
 ## What's in here
 
-- `install.sh` / `uninstall.sh` — install this configuration, or uninstall
-  it and revert to the state before the last install.
+- `install.sh` / `uninstall.sh` — install or update this configuration
+  (re-run `install.sh` after `git pull`), or uninstall it. Installs are
+  tracked in `~/.pi/agent/.your-minimal-pi-state.json`; extensions live in
+  the namespaced `extensions/your-minimal-pi/` subdirectory of the target.
 - `settings.json` / `SYSTEM.md` — the minimal settings and prompt.
 - `agents.json` — the `plan` and `coding` definitions (tools + instructions).
 - `keybindings.json` — unbinds thinking-level cycling so Shift+Tab is free.
