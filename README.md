@@ -1,9 +1,9 @@
 # your-minimal-pi
 
 A minimal configuration for [pi](https://github.com/earendil-works/pi)
-(1.9.0): a one-line system prompt and two switchable working identities —
-`coding` for implementation (4 tools) and `plan` for read-only exploration
-(5 tools).
+(1.9.0): a one-line system prompt and three switchable working identities —
+`coding` for implementation (4 tools), `plan` for read-only exploration
+(5 tools), and `research` for read-only investigation (3 tools).
 
 ## Why
 
@@ -15,8 +15,9 @@ setup keeps the surface small:
 - one-line system prompt instead of pi's default preamble/tools/rules/docs;
 - builtin `mcp`, `llama.cpp`, `codemode`, and `tool-search` extensions off;
 - a small managed tool surface: 4 tools in `coding` (`read`, `bash`, `edit`,
-  `write`) and 5 read-only tools in `plan` (`read`, `grep`, `find`, `ls`,
-  `questionnaire`) — 8 distinct managed tools in total, swapped per agent;
+  `write`), 5 read-only tools in `plan` (`read`, `grep`, `find`, `ls`,
+  `questionnaire`), and 3 in `research` (`read`, `grep`, `questionnaire`) —
+  8 distinct managed tools in total, swapped per agent;
 - retries, cache warming, telemetry, and startup notices off;
 - optional TinyFish-backed `websearch`/`webfetch` tools behind a single
   `/web on|off` master switch (off by default, one API key, stored only in
@@ -85,7 +86,7 @@ pi --agent coding       # start in the coding agent
 In-session:
 
 - **Shift+Tab** — toggle between `coding` and `plan`
-- `/agent` — open the selector; `/agent plan` / `/agent coding` — switch directly
+- `/agent` — open the selector; `/agent plan` / `/agent coding` / `/agent research` — switch directly (Shift+Tab cycles all three)
 - `/todos` — list the captured plan steps
 - `/todos hide` / `/todos show` — toggle the one-line widget
 - `/todos clear` — reset plan tracking manually
@@ -121,6 +122,7 @@ pi --web=false                             # interactive session with web off th
 pi -p --agent coding --web=false -t read,bash,edit,write "task"
                                             # strict coding tool set (a preset alone preserves
                                             # unmanaged tools from other extensions)
+pi -p --agent research --web "question"    # read-only research report with web sources
 ```
 
 Without the flag, interactive TUI/RPC sessions follow the persisted `/web`
@@ -128,15 +130,17 @@ switch in `web.json`; in print/JSON mode web defaults to off unless `--web`
 is passed. Inside a session started with an explicit `--web`/`--web=false`,
 `/web on|off` changes only that session and says so; the persisted switch is
 untouched. Use `--mode json` with `-p` for machine-readable output and
-`--no-session` for ephemeral runs.
+`--no-session` for ephemeral runs. The `research` preset's `questionnaire`
+tool is interactive-only and unavailable in print/JSON mode, so headless
+research prompts should be self-contained.
 
 ## Compatibility with other extensions
 
 Switching agents only swaps the tools managed by `agents.json` (the union of
-the two presets' tool lists). Tools from other extensions stay active in
-both agents **if you enabled them yourself** through your own
+all presets' tool lists). Tools from other extensions stay active in
+every agent **if you enabled them yourself** through your own
 `packages`/`defaultTools` settings — this repo neither enables nor disables
-them for you, so your active tool count can exceed 4/5 with extras. The
+them for you, so your active tool count can exceed the preset's count with extras. The
 shipped settings do turn off the builtin `mcp`, `llama.cpp`, `codemode`, and
 `tool-search` extensions; if you use any of those, remove the matching
 `-builtin:` lines from your installed `settings.json` after installing.
@@ -156,7 +160,9 @@ searching.
   tracked in `~/.pi/agent/.your-minimal-pi-state.json`; extensions live in
   the namespaced `extensions/your-minimal-pi/` subdirectory of the target.
 - `settings.json` / `SYSTEM.md` — the minimal settings and prompt.
-- `agents.json` — the `plan` and `coding` definitions (tools + instructions).
+- `agents.json` — the `plan`, `coding`, and `research` definitions
+  (tools + instructions). `research` is read-only investigation; web tools
+  are intentionally not listed in any preset (see `/web` above).
 - `keybindings.json` — unbinds thinking-level cycling so Shift+Tab is free.
 - `extensions/agent.ts` — locally modified official preset example: agent
   switching, no `(none)` state, coding by default, and plan-step

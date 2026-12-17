@@ -290,10 +290,12 @@ export default function agentExtension(pi: ExtensionAPI) {
 		activePresetName = name;
 		activePreset = preset;
 
-		// Switching to coding with pending plan steps starts plan execution tracking
+		// Switching to coding with pending plan steps starts plan execution tracking;
+		// any other preset (plan, research, ...) clears it so remaining steps are
+		// never injected into a non-executing preset's turns.
 		if (name === "coding" && todoItems.some((t) => !t.completed)) {
 			executingPlan = true;
-		} else if (name === "plan") {
+		} else {
 			executingPlan = false;
 		}
 		if (todoItems.length > 0) {
@@ -653,7 +655,7 @@ export default function agentExtension(pi: ExtensionAPI) {
 		}
 		if (activePresetName === "coding" && todoItems.some((t) => !t.completed)) {
 			executingPlan = true;
-		} else if (activePresetName === "plan") {
+		} else {
 			executingPlan = false;
 		}
 
