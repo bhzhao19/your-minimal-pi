@@ -169,7 +169,9 @@ searching.
   extraction/progress tracking borrowed from the official plan-mode example.
 - `extensions/questionnaire.ts` — structured clarifying-question tool
   (plan agent only).
-- `extensions/tps.ts` — per-turn token/TPS summary line.
+- `extensions/tps.ts` — per-turn generation-TPS summary line (model
+  streaming time only, excluding tool execution; falls back to wall-clock
+  rate when no streaming spans were measured).
 - `extensions/web.ts` — TinyFish-backed `websearch` and `webfetch` tools
   (`GET https://api.search.tinyfish.ai`, `POST https://api.fetch.tinyfish.ai`,
   `X-API-Key` header) behind the `/web` command's master switch and single

@@ -7,11 +7,53 @@ function isAssistantMessage(message: unknown): message is AssistantMessage {
 	return role === "assistant";
 }
 
+function messageKey(message: unknown): string {
+	const id = (message as { id?: unknown }).id;
+	return typeof id === "string" && id.length > 0 ? id : "__pending__";
+}
+
 export default function (pi: ExtensionAPI) {
 	let agentStartMs: number | null = null;
+	// Summed model-generation time for the current run: per assistant message,
+	// the span from its first to its last streamed update (falling back to
+	// message_start -> message_end when no updates were observed). Tool
+	// execution happens between messages, so it never enters this total.
+	let generationMs = 0;
+	const spans = new Map<string, { startMs: number; firstUpdateMs?: number; lastUpdateMs?: number }>();
 
 	pi.on("agent_start", () => {
 		agentStartMs = Date.now();
+		generationMs = 0;
+		spans.clear();
+	});
+
+	pi.on("message_start", (event) => {
+		if (!isAssistantMessage(event.message)) return;
+		spans.set(messageKey(event.message), { startMs: Date.now() });
+	});
+
+	pi.on("message_update", (event) => {
+		if (!isAssistantMessage(event.message)) return;
+		const key = messageKey(event.message);
+		const now = Date.now();
+		const span = spans.get(key) ?? { startMs: now };
+		if (span.firstUpdateMs === undefined) span.firstUpdateMs = now;
+		span.lastUpdateMs = now;
+		spans.set(key, span);
+	});
+
+	pi.on("message_end", (event) => {
+		if (!isAssistantMessage(event.message)) return;
+		const key = messageKey(event.message);
+		const span = spans.get(key);
+		spans.delete(key);
+		if (!span) return;
+		const now = Date.now();
+		const decodedMs =
+			span.firstUpdateMs !== undefined && span.lastUpdateMs !== undefined
+				? span.lastUpdateMs - span.firstUpdateMs
+				: now - span.startMs;
+		generationMs += decodedMs > 0 ? decodedMs : now - span.startMs;
 	});
 
 	pi.on("agent_end", (event, ctx) => {
@@ -20,6 +62,9 @@ export default function (pi: ExtensionAPI) {
 
 		const elapsedMs = Date.now() - agentStartMs;
 		agentStartMs = null;
+		const measuredGenerationMs = generationMs;
+		generationMs = 0;
+		spans.clear();
 		if (elapsedMs <= 0) return;
 
 		let input = 0;
@@ -39,9 +84,14 @@ export default function (pi: ExtensionAPI) {
 
 		if (output <= 0) return;
 
-		const elapsedSeconds = elapsedMs / 1000;
-		const tokensPerSecond = output / elapsedSeconds;
-		const message = `TPS ${tokensPerSecond.toFixed(1)} tok/s. out ${output.toLocaleString()}, in ${input.toLocaleString()}, cache r/w ${cacheRead.toLocaleString()}/${cacheWrite.toLocaleString()}, total ${totalTokens.toLocaleString()}, ${elapsedSeconds.toFixed(1)}s`;
+		const wallSeconds = elapsedMs / 1000;
+		const generationSeconds = measuredGenerationMs / 1000;
+		const tokensPerSecond = generationSeconds > 0 ? output / generationSeconds : output / wallSeconds;
+		const durationText =
+			generationSeconds > 0
+				? `gen ${generationSeconds.toFixed(1)}s of ${wallSeconds.toFixed(1)}s wall`
+				: `${wallSeconds.toFixed(1)}s`;
+		const message = `TPS ${tokensPerSecond.toFixed(1)} tok/s. out ${output.toLocaleString()}, in ${input.toLocaleString()}, cache r/w ${cacheRead.toLocaleString()}/${cacheWrite.toLocaleString()}, total ${totalTokens.toLocaleString()}, ${durationText}`;
 		ctx.ui.notify(message, "info");
 	});
 }
