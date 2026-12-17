@@ -107,6 +107,29 @@ In-session:
 4. When every step is done, tracking clears itself. After each turn,
    `tps.ts` appends a `TPS x.x tok/s. out ..., in ...` line.
 
+### CLI (non-interactive) use
+
+`pi -p` runs a task headlessly; the coding preset is selected with
+`--agent coding` (also the fresh-session default), and `websearch`/`webfetch`
+take an opt-in boolean flag that applies to that run only and is never
+persisted:
+
+```sh
+pi -p --agent coding "task"                # web off (CLI default in print/JSON mode)
+pi -p --agent coding --web "task"          # web on for this run (requires a saved key)
+pi --web=false                             # interactive session with web off this run only
+pi -p --agent coding --web=false -t read,bash,edit,write "task"
+                                            # strict coding tool set (a preset alone preserves
+                                            # unmanaged tools from other extensions)
+```
+
+Without the flag, interactive TUI/RPC sessions follow the persisted `/web`
+switch in `web.json`; in print/JSON mode web defaults to off unless `--web`
+is passed. Inside a session started with an explicit `--web`/`--web=false`,
+`/web on|off` changes only that session and says so; the persisted switch is
+untouched. Use `--mode json` with `-p` for machine-readable output and
+`--no-session` for ephemeral runs.
+
 ## Compatibility with other extensions
 
 Switching agents only swaps the tools managed by `agents.json` (the union of

@@ -13,6 +13,10 @@
  * - `/web key <value>`- set the key directly (value lands in the transcript)
  * - `/web key clear`  - remove the key and disable the web tools
  *
+ * CLI: `--web` / `--web=false` forces the switch for one run only (never
+ * persisted, still requires a saved key to enable). Without the flag,
+ * print/JSON mode defaults to off; TUI/RPC follow the persisted switch above.
+ *
  * Tools are registered with `defaultActive: false` and are deliberately NOT
  * listed in agents.json, so agent.ts preset switching preserves the /web
  * state instead of resetting it. As a second line of defense, `execute()`
@@ -166,7 +170,27 @@ async function fetchWithTimeout(
 }
 
 export default function webExtension(pi: ExtensionAPI) {
+	// Per-session CLI override from `--web` / `--web=false` (never persisted).
+	// Set from the flag at session_start; an explicit flag also makes
+	// /web on|off session-only. Without a flag, print/JSON (CLI) runs default
+	// to off while TUI/RPC follow the persisted /web switch in web.json.
+	let webFlagExplicit = false;
+	let webFlagOverride: boolean | undefined;
+
+	pi.registerFlag("web", {
+		description:
+			"Enable websearch/webfetch for this run only: --web (on) or --web=false (off). Omit to use the /web switch; in print/JSON mode web defaults to off",
+		type: "boolean",
+	});
+
+	function parseWebFlag(value: unknown): boolean | undefined {
+		if (value === true || value === "true") return true;
+		if (value === false || value === "false") return false;
+		return undefined;
+	}
+
 	function isEnabled(cfg: WebConfig): boolean {
+		if (webFlagOverride !== undefined) return webFlagOverride && cfg.apiKey.length > 0;
 		return cfg.enabled && cfg.apiKey.length > 0;
 	}
 
@@ -189,7 +213,10 @@ export default function webExtension(pi: ExtensionAPI) {
 	}
 
 	function guard(cfg: WebConfig): string | null {
-		if (!cfg.enabled) {
+		if (webFlagOverride === false) {
+			return "Error: web tools are off for this session (CLI --web=false or the CLI default). Pass --web to enable them for this run.";
+		}
+		if (webFlagOverride === undefined && !cfg.enabled) {
 			return "Error: web tools are disabled by the /web master switch. Run /web on to enable websearch and webfetch.";
 		}
 		if (!cfg.apiKey) {
@@ -467,7 +494,12 @@ export default function webExtension(pi: ExtensionAPI) {
 	function showStatus(cfg: WebConfig, ctx: ExtensionContext): void {
 		const active = pi.getActiveTools();
 		const toolsActive = TOOL_NAMES.every((t) => active.includes(t));
-		const state = !cfg.enabled ? "off" : cfg.apiKey ? "on" : "on (no API key — tools inactive)";
+		const configState = !cfg.enabled ? "off" : cfg.apiKey ? "on" : "on (no API key — tools inactive)";
+		const state = webFlagExplicit
+			? `${webFlagOverride && cfg.apiKey ? "on" : "off"} (this session only, --web flag; persisted config: ${configState})`
+			: webFlagOverride === false
+				? `off (CLI default for this run; persisted config: ${configState})`
+				: configState;
 		ctx.ui.notify(
 			[
 				`Web tools: ${state}`,
@@ -488,10 +520,14 @@ export default function webExtension(pi: ExtensionAPI) {
 		cfg.apiKey = trimmed;
 		saveConfig(cfg);
 		applyState(cfg, ctx);
-		ctx.ui.notify(
-			`TinyFish API key saved (${maskedKey(trimmed)}). ${cfg.enabled ? "Web tools are active." : "Run /web on to enable websearch and webfetch."}`,
-			"info",
-		);
+		const suffix = webFlagExplicit
+			? webFlagOverride
+				? "Web tools are active for this session."
+				: "Web tools remain off for this session (--web flag)."
+			: cfg.enabled
+				? "Web tools are active."
+				: "Run /web on to enable websearch and webfetch.";
+		ctx.ui.notify(`TinyFish API key saved (${maskedKey(trimmed)}). ${suffix}`, "info");
 	}
 
 	pi.registerCommand("web", {
@@ -515,6 +551,12 @@ export default function webExtension(pi: ExtensionAPI) {
 					ctx.ui.notify("No TinyFish API key set. Run /web key first; web tools remain disabled.", "warning");
 					return;
 				}
+				if (webFlagExplicit) {
+					webFlagOverride = true;
+					applyState(cfg, ctx);
+					ctx.ui.notify("Web tools enabled for this session only (--web flag present; persisted config unchanged).", "info");
+					return;
+				}
 				cfg.enabled = true;
 				saveConfig(cfg);
 				applyState(cfg, ctx);
@@ -523,6 +565,12 @@ export default function webExtension(pi: ExtensionAPI) {
 			}
 
 			if (sub === "off") {
+				if (webFlagExplicit) {
+					webFlagOverride = false;
+					applyState(cfg, ctx);
+					ctx.ui.notify("Web tools disabled for this session only (--web flag present; persisted config unchanged).", "info");
+					return;
+				}
 				cfg.enabled = false;
 				saveConfig(cfg);
 				applyState(cfg, ctx);
@@ -535,6 +583,7 @@ export default function webExtension(pi: ExtensionAPI) {
 				if (rest.length > 0 && rest[0].toLowerCase() === "clear") {
 					cfg.apiKey = "";
 					cfg.enabled = false;
+					webFlagOverride = false;
 					saveConfig(cfg);
 					applyState(cfg, ctx);
 					ctx.ui.notify("TinyFish API key cleared; web tools disabled.", "info");
@@ -564,13 +613,20 @@ export default function webExtension(pi: ExtensionAPI) {
 	// --- session start -----------------------------------------------------
 
 	pi.on("session_start", async (_event, ctx) => {
+		const parsedFlag = parseWebFlag(pi.getFlag("web"));
+		webFlagExplicit = parsedFlag !== undefined;
+		webFlagOverride =
+			parsedFlag ?? (ctx.mode === "print" || ctx.mode === "json" ? false : undefined);
+
 		const { cfg, parseError } = loadConfig();
 		if (parseError) {
 			ctx.ui.notify(`Warning: could not parse ${configPath()} (${parseError}); web tools disabled. Fix or delete the file.`, "warning");
 			ctx.ui.setStatus("web", undefined);
 			return;
 		}
-		if (cfg.enabled && !cfg.apiKey) {
+		if (webFlagOverride === true && !cfg.apiKey) {
+			ctx.ui.notify("Web tools were requested via --web but no TinyFish API key is set. Run /web key to set one.", "warning");
+		} else if (webFlagOverride === undefined && cfg.enabled && !cfg.apiKey) {
 			ctx.ui.notify("Web tools are marked enabled but no TinyFish API key is set. Run /web key to set one.", "warning");
 		}
 		applyState(cfg, ctx);
