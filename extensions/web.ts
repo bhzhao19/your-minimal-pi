@@ -208,6 +208,22 @@ export default function webExtension(pi: ExtensionAPI) {
 					"Optional short statement of the underlying goal; helps TinyFish rank results against intent",
 			}),
 		),
+		// TinyFish serves a fixed 10 results per page with no count parameter;
+		// page (0-10) selects the slice of the ranking, limit trims it locally.
+		page: Type.Optional(
+			Type.Integer({
+				minimum: 0,
+				maximum: 10,
+				description: "Result page starting at 0; each page has up to 10 results (default 0). Use page 1+ only if the first page is not enough.",
+			}),
+		),
+		limit: Type.Optional(
+			Type.Integer({
+				minimum: 1,
+				maximum: 10,
+				description: "Max results to return from this page, 1-10 (default 10). Use a smaller limit for a quick overview.",
+			}),
+		),
 	});
 
 	pi.registerTool({
@@ -218,6 +234,7 @@ export default function webExtension(pi: ExtensionAPI) {
 		promptSnippet: "Search the web (TinyFish)",
 		promptGuidelines: [
 			"Use websearch for current/external facts, then webfetch a promising result URL for full content rather than relying only on snippets.",
+			"One search usually suffices; stop once answered — don't chase incidental context.",
 		],
 		parameters: WebSearchParams,
 		defaultActive: false,
@@ -231,7 +248,8 @@ export default function webExtension(pi: ExtensionAPI) {
 			const query = params.query.trim();
 			if (!query) return errorResult("Error: query must not be empty.");
 
-			const searchParams = new URLSearchParams({ query });
+			const page = params.page ?? 0;
+			const searchParams = new URLSearchParams({ query, page: String(page) });
 			if (params.purpose?.trim()) searchParams.set("purpose", params.purpose.trim());
 
 			let response: Response;
@@ -261,11 +279,14 @@ export default function webExtension(pi: ExtensionAPI) {
 				return errorResult("Error: TinyFish search returned a non-JSON response.");
 			}
 
-			const results = data.results ?? [];
+			const allResults = data.results ?? [];
+			const limit = params.limit ?? 10;
+			const results = allResults.slice(0, limit);
 			const details: WebSearchDetails = {
 				query: data.query ?? query,
-				totalResults: data.total_results ?? results.length,
-				page: data.page ?? 0,
+				// API's total_results counts only this page's results, not all matches.
+				totalResults: data.total_results ?? allResults.length,
+				page: data.page ?? page,
 				results,
 			};
 
@@ -276,7 +297,10 @@ export default function webExtension(pi: ExtensionAPI) {
 				};
 			}
 
-			const lines = [`Search results for "${details.query}" (${details.totalResults} total):`, ""];
+			const lines = [
+				`Search results for "${details.query}" (page ${details.page}, showing ${results.length} of ${details.totalResults} on this page):`,
+				"",
+			];
 			for (const r of results) {
 				const title = r.title?.trim() || "(no title)";
 				const where = [r.site_name, r.date, r.publisher].filter(Boolean).join(" · ");

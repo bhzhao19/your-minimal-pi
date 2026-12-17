@@ -145,4 +145,6 @@ searching.
   (`GET https://api.search.tinyfish.ai`, `POST https://api.fetch.tinyfish.ai`,
   `X-API-Key` header) behind the `/web` command's master switch and single
   API key stored in `~/.pi/agent/web.json`. Off by default; `webfetch` output
-  is capped at 30,000 characters per call.
+  is capped at 30,000 characters per call. TinyFish serves a fixed 10
+  results per page, so `websearch` exposes `page` (0-10) for deeper results
+  and `limit` (1-10) to trim a page down.
