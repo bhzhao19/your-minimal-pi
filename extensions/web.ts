@@ -349,11 +349,13 @@ export default function webExtension(pi: ExtensionAPI) {
 			return new Text(theme.fg("toolTitle", theme.bold("websearch ")) + theme.fg("muted", query), 0, 0);
 		},
 
-		renderResult(result, _options, theme) {
+		renderResult(result, options, theme) {
 			const details = result.details as WebSearchDetails | WebErrorDetails | undefined;
 			const text = result.content[0];
 			const body = text?.type === "text" ? text.text : "";
 			if (details && "error" in details) return new Text(theme.fg("warning", body), 0, 0);
+			// Collapsed success shows nothing beyond the renderCall line; Ctrl+O expands.
+			if (!options.expanded) return new Text("", 0, 0);
 			return new Text(body, 0, 0);
 		},
 	});
@@ -478,11 +480,13 @@ export default function webExtension(pi: ExtensionAPI) {
 			return new Text(theme.fg("toolTitle", theme.bold("webfetch ")) + theme.fg("muted", url), 0, 0);
 		},
 
-		renderResult(result, _options, theme) {
+		renderResult(result, options, theme) {
 			const details = result.details as WebFetchDetails | WebErrorDetails | undefined;
 			const text = result.content[0];
 			const body = text?.type === "text" ? text.text : "";
 			if (details && "error" in details) return new Text(theme.fg("warning", body), 0, 0);
+			// Collapsed success shows nothing beyond the renderCall line; Ctrl+O expands.
+			if (!options.expanded) return new Text("", 0, 0);
 			return new Text(body, 0, 0);
 		},
 	});
