@@ -6,7 +6,7 @@
  * - `/loop [interval] [prompt]`: fixed interval, self-paced (model-chosen delay via
  *   ScheduleWakeup), or the maintenance prompt (built-in or loop.md) when no prompt is given.
  * - `CronCreate(cron, prompt, recurring)`, `CronList()`, `CronDelete(id)`: 5-field cron
- *   in local time, 8-char ids, max 50 tasks, 30-day expiry, one-shot tasks self-delete.
+ *   in local time, 8-char ids, max 50 tasks, 7-day expiry, one-shot tasks self-delete.
  * - `ScheduleWakeup(delaySeconds, reason, prompt, noop, stop)`: backs self-paced loops;
  *   delay clamped to 60-3600s, `stop: true` cancels pending wakeups.
  * - Fires only while idle; missed fires collapse to a single fire when idle (no catch-up).
@@ -41,7 +41,7 @@ import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 
 const MAX_TASKS = 50;
-const EXPIRY_MS = 30 * 24 * 60 * 60 * 1000;
+const EXPIRY_MS = 7 * 24 * 60 * 60 * 1000;
 const TICK_MS = 1000;
 const SENTINEL = "<<autonomous-loop-dynamic>>";
 const FIVE_MIN_MS = 5 * 60 * 1000;
@@ -532,14 +532,14 @@ export default function loopExtension(pi: ExtensionAPI) {
 	const CronCreateParams = Type.Object({
 		cron: Type.String({ description: "5-field cron expression (minute hour day-of-month month day-of-week), local time. Supports *, values, */step, ranges, lists. No names/L/W/?." }),
 		prompt: Type.String({ description: "Prompt to run each time the task fires (between turns, only while idle)." }),
-		recurring: Type.Optional(Type.Boolean({ description: "True (default): repeat until cancelled or 30-day expiry. False: fire once at the next matching time, then self-delete." })),
+		recurring: Type.Optional(Type.Boolean({ description: "True (default): repeat until cancelled or 7-day expiry. False: fire once at the next matching time, then self-delete." })),
 	});
 
 	pi.registerTool({
 		name: "CronCreate",
 		label: "Cron Create",
 		description:
-			"Schedule a prompt to run on a cron schedule in this session. The task fires only while the agent is idle; missed fires collapse to one (no catch-up). Pure step expressions (*/5 * * * *, 0 */2 * * *, 0 0 */3 * *) are anchored relative to creation time; other expressions use wall-clock time with a fixed jitter offset. Recurring tasks auto-expire after 30 days. Max 50 tasks per session. Cancel with CronDelete(id).",
+			"Schedule a prompt to run on a cron schedule in this session. The task fires only while the agent is idle; missed fires collapse to one (no catch-up). Pure step expressions (*/5 * * * *, 0 */2 * * *, 0 0 */3 * *) are anchored relative to creation time; other expressions use wall-clock time with a fixed jitter offset. Recurring tasks auto-expire after 7 days. Max 50 tasks per session. Cancel with CronDelete(id).",
 		promptGuidelines: [
 			"Use CronCreate for one-time reminders (recurring: false with a pinned minute/hour cron) and recurring prompts.",
 			"For relative intervals like 'every 5 minutes', use a step cron such as */5 * * * *; it is anchored to creation time, not the wall clock.",
@@ -589,7 +589,7 @@ export default function loopExtension(pi: ExtensionAPI) {
 			addTask(task);
 
 			const text = recurring
-				? `Scheduled ${task.id} (${task.cron}) — next run ${fmtTime(task.nextFireAt)}. Recurring tasks auto-expire after 30 days; cancel sooner with CronDelete("${task.id}").`
+				? `Scheduled ${task.id} (${task.cron}) — next run ${fmtTime(task.nextFireAt)}. Recurring tasks auto-expire after 7 days; cancel sooner with CronDelete("${task.id}").`
 				: `Scheduled one-time task ${task.id} (${task.cron}) — fires ${fmtTime(task.nextFireAt)}.`;
 			return { content: [{ type: "text" as const, text }], details: { id: task.id, cron: task.cron, prompt, recurring, kind: task.kind, nextFireAt: task.nextFireAt } };
 		},
@@ -609,6 +609,30 @@ export default function loopExtension(pi: ExtensionAPI) {
 		},
 	});
 
+	function sortedTasks(): LoopTask[] {
+		return [...tasks.values()].sort((a, b) => a.nextFireAt - b.nextFireAt);
+	}
+
+	function formatTaskList(): string {
+		const list = sortedTasks();
+		if (list.length === 0) return "No scheduled tasks.";
+		return list
+			.map((t) => {
+				const schedule = t.kind === "interval" ? `${t.cron ?? ""} (every ${t.periodMs ? fmtDur(t.periodMs) : "?"})` : (t.cron ?? "wakeup");
+				const promptText = t.prompt === SENTINEL ? "(maintenance prompt)" : trunc(t.prompt, 80);
+				const suffix = t.recurring ? "" : " [one-time]";
+				return `${t.id}  ${schedule}  next: ${fmtTime(t.nextFireAt)}${suffix}  ${promptText}`;
+			})
+			.join("\n");
+	}
+
+	function cancelTask(id: string): boolean {
+		if (!tasks.delete(id)) return false;
+		persist();
+		updateStatus();
+		return true;
+	}
+
 	// --- CronList -----------------------------------------------------------
 
 	pi.registerTool({
@@ -622,17 +646,8 @@ export default function loopExtension(pi: ExtensionAPI) {
 		async execute(_toolCallId, _params, _signal, _onUpdate, ctx) {
 			ctxRef = ctx;
 			if (!loopEnabled) return errorResult(offMsg);
-			const list = [...tasks.values()].sort((a, b) => a.nextFireAt - b.nextFireAt);
-			if (list.length === 0) {
-				return { content: [{ type: "text" as const, text: "No scheduled tasks." }], details: { tasks: [] } };
-			}
-			const lines = list.map((t) => {
-				const schedule = t.kind === "interval" ? `${t.cron ?? ""} (every ${t.periodMs ? fmtDur(t.periodMs) : "?"})` : (t.cron ?? "wakeup");
-				const promptText = t.prompt === SENTINEL ? "(maintenance prompt)" : trunc(t.prompt, 80);
-				const suffix = t.recurring ? "" : " [one-time]";
-				return `${t.id}  ${schedule}  next: ${fmtTime(t.nextFireAt)}${suffix}  ${promptText}`;
-			});
-			const text = lines.join("\n");
+			const list = sortedTasks();
+			const text = formatTaskList();
 			return {
 				content: [{ type: "text" as const, text }],
 				details: { tasks: list.map((t) => ({ id: t.id, kind: t.kind, cron: t.cron, prompt: t.prompt, recurring: t.recurring, dynamic: t.dynamic, nextFireAt: t.nextFireAt })) },
@@ -665,11 +680,9 @@ export default function loopExtension(pi: ExtensionAPI) {
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			ctxRef = ctx;
 			if (!loopEnabled) return errorResult(offMsg);
-			if (!tasks.delete(params.id)) {
+			if (!cancelTask(params.id)) {
 				return errorResult(`Error: no scheduled task with id "${params.id}". Use CronList to see active tasks.`);
 			}
-			persist();
-			updateStatus(ctx);
 			const text = `Cancelled task ${params.id}.`;
 			return { content: [{ type: "text" as const, text }], details: { id: params.id, cancelled: true } };
 		},
@@ -799,13 +812,15 @@ export default function loopExtension(pi: ExtensionAPI) {
 			}
 
 			if (trimmed === "") {
-				const state = cronDisabled() ? "disabled (PI_DISABLE_CRON=1)" : loopEnabled ? "on" : "off";
+				const state = cronDisabled() ? "off (PI_DISABLE_CRON=1)" : loopEnabled ? "on" : "off";
+				const activeNow = new Set(pi.getActiveTools());
+				const activeLoopTools = TOOL_NAMES.filter((t) => activeNow.has(t));
 				ctx.ui.notify(
 					[
 						`Loop tools: ${state}`,
 						`Scheduled tasks: ${tasks.size}`,
-						"Usage: /loop [interval] [prompt]",
-						"       /loop on | /loop off",
+						`Tools active: ${activeLoopTools.length > 0 ? activeLoopTools.join(", ") : "none"}`,
+						"Use /loop [interval] [prompt], /loop on|off to change.",
 					].join("\n"),
 					"info",
 				);
@@ -851,6 +866,33 @@ export default function loopExtension(pi: ExtensionAPI) {
 			const roundedNote = invocation.interval.roundedFrom ? `Rounded ${invocation.interval.roundedFrom} → ${fmtDur(invocation.interval.periodMs)}. ` : "";
 			ctx.ui.notify(`${roundedNote}Scheduled ${task.id} · every ${fmtDur(invocation.interval.periodMs)} · next ${fmtTime(task.nextFireAt)}`, "info");
 			runNow(invocation.mode === "fixed" ? invocation.prompt : resolveMaintenancePrompt());
+		},
+	});
+
+	// --- /cronlist & /crondelete commands (usable while tools are off) ------
+
+	pi.registerCommand("cronlist", {
+		description: "List scheduled tasks. Usage: /cronlist",
+		handler: async (_args, ctx) => {
+			ctxRef = ctx;
+			ctx.ui.notify(formatTaskList(), "info");
+		},
+	});
+
+	pi.registerCommand("crondelete", {
+		description: "Cancel a scheduled task by id. Usage: /crondelete <id>",
+		handler: async (args, ctx) => {
+			ctxRef = ctx;
+			const id = args.trim();
+			if (!id) {
+				ctx.ui.notify("Usage: /crondelete <id>", "error");
+				return;
+			}
+			if (!cancelTask(id)) {
+				ctx.ui.notify(`Error: no scheduled task with id "${id}".`, "error");
+				return;
+			}
+			ctx.ui.notify(`Cancelled task ${id}.`, "info");
 		},
 	});
 
