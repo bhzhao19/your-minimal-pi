@@ -428,7 +428,8 @@ export default function agentExtension(pi: ExtensionAPI) {
 			const summary = executingPlan
 				? `📋 Plan ${completedCount}/${todoItems.length} done — /todos for details`
 				: `📋 Plan captured: ${todoItems.length} step(s) — switch to coding to execute`;
-			ctx.ui.setWidget("plan-todos", [summary]);
+			// Below the editor: the above-editor slot belongs to loop alone.
+			ctx.ui.setWidget("plan-todos", [summary], { placement: "belowEditor" });
 		} else {
 			ctx.ui.setWidget("plan-todos", undefined);
 		}

@@ -10,7 +10,7 @@ STATE_FILE="$TARGET/.your-minimal-pi-state.json"
 EXT_NS_DIR="extensions/your-minimal-pi"
 
 FILES=(SYSTEM.md agents.json keybindings.json)
-EXTENSIONS=(agent.ts questionnaire.ts tps.ts web.ts)
+EXTENSIONS=(agent.ts loop.ts questionnaire.ts tps.ts web.ts)
 
 # Files this install owns, as paths relative to $TARGET. Extensions live in a
 # namespaced subdirectory so generic filenames (agent.ts, web.ts, ...) cannot

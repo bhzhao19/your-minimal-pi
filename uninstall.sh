@@ -11,7 +11,7 @@ STATE_FILE="$TARGET/.your-minimal-pi-state.json"
 EXT_NS_DIR="extensions/your-minimal-pi"
 
 SHARED_FILES=(settings.json SYSTEM.md agents.json keybindings.json)
-EXTENSIONS=(agent.ts questionnaire.ts tps.ts web.ts)
+EXTENSIONS=(agent.ts loop.ts questionnaire.ts tps.ts web.ts)
 
 # --- state helpers (mirrors install.sh) --------------------------------------
 
