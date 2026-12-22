@@ -95,6 +95,14 @@ In-session:
 - `/web key` — prompt to set the TinyFish API key; `/web key <value>` sets it
   directly (the value lands in the transcript — prefer the prompt);
   `/web key clear` removes the key and disables the web tools
+- `/context` — open a `/model`-style selector (all models from configured
+  providers with their context lengths; type to fuzzy-filter, ↑/↓ to move,
+  Enter to pick, then type the new value)
+- `/context <value>` — set the current model's `contextWindow` directly;
+  `/context <provider/modelId> <value>` — set any known model. Values are
+  integers with an optional `k`/`m` suffix (case-insensitive): `256000`,
+  `256k`, `1m`. Persisted to `~/.pi/agent/models.json` (a `models[]` entry
+  for custom providers, `modelOverrides` otherwise); no upstream-limit check
 
 ### Typical flow
 
@@ -169,6 +177,10 @@ searching.
   extraction/progress tracking borrowed from the official plan-mode example.
 - `extensions/questionnaire.ts` — structured clarifying-question tool
   (plan agent only).
+- `extensions/context.ts` — `/context` command to persistently set any
+  model's `contextWindow` in `~/.pi/agent/models.json` (outside this repo),
+  via `/model`-style selector or direct values; integer values with optional
+  case-insensitive `k`/`m` suffix only.
 - `extensions/tps.ts` — per-turn generation-TPS summary line (model
   streaming time only, excluding tool execution; falls back to wall-clock
   rate when no streaming spans were measured).
