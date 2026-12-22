@@ -1,17 +1,28 @@
 /**
  * Web Tools - TinyFish-backed websearch/webfetch, behind one master switch.
  *
- * Both tools share a single switch and a single TinyFish API key, stored in
- * `~/.pi/agent/web.json` (`{ "enabled": boolean, "apiKey": string }`). The
+ * Both tools share a single switch and a list of TinyFish API keys, stored
+ * in `~/.pi/agent/web.json` (`{ "enabled": boolean, "apiKeys": string[] }`;
+ * a legacy `{ "apiKey": string }` file is migrated in memory on load). The
  * file is machine-local secret state: install.sh never creates or overwrites
  * it, and .gitignore keeps it out of the repo.
  *
+ * Key rotation is deliberately memory-only: a closure pointer starts at 0
+ * on each session load and advances past a key only when it fails with
+ * 401/403/429 (the next key is then tried within the same call). Nothing
+ * about which key is "current" is persisted, so there is no bad-key state
+ * to maintain and no write races; a dead key costs one failed attempt at
+ * the start of each new session before rotation moves past it.
+ *
  * Usage (pi command):
- * - `/web`            - show status (switch, masked key, active tools)
+ * - `/web`            - show status (switch, masked keys, active tools)
  * - `/web on|off`     - master switch for both tools, persisted immediately
- * - `/web key`        - prompt for the TinyFish API key (TUI input dialog)
- * - `/web key <value>`- set the key directly (value lands in the transcript)
- * - `/web key clear`  - remove the key and disable the web tools
+ * - `/web key`        - open the key management panel (TUI; add prompt
+ *                       elsewhere): select a key to delete it or make it the
+ *                       active rotation start for this session
+ * - `/web key <value>`- add the key directly (value lands in the transcript)
+ * - `/web key add <value>` / `/web key list` / `/web key remove <n>`
+ * - `/web key clear`  - remove all keys and disable the web tools
  *
  * CLI: `--web` / `--web=false` forces the switch for one run only (never
  * persisted, still requires a saved key to enable). Without the flag,
@@ -25,9 +36,9 @@
 
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import { Text } from "@earendil-works/pi-tui";
+import { Container, getSelectPageIndex, Spacer, Text, type KeybindingsManager } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 
 const TOOL_NAMES = ["websearch", "webfetch"] as const;
@@ -39,10 +50,14 @@ const MAX_FETCH_CHARS = 30_000;
 
 interface WebConfig {
 	enabled: boolean;
-	apiKey: string;
+	apiKeys: string[];
 }
 
-const DEFAULT_CONFIG: WebConfig = { enabled: false, apiKey: "" };
+const DEFAULT_CONFIG: WebConfig = { enabled: false, apiKeys: [] };
+
+function hasKeys(cfg: WebConfig): boolean {
+	return cfg.apiKeys.length > 0;
+}
 
 interface WebSearchResultItem {
 	position?: number;
@@ -96,11 +111,17 @@ function loadConfig(): { cfg: WebConfig; parseError: string | null } {
 	const path = configPath();
 	if (!existsSync(path)) return { cfg: { ...DEFAULT_CONFIG }, parseError: null };
 	try {
-		const raw = JSON.parse(readFileSync(path, "utf-8")) as Partial<WebConfig>;
+		const raw = JSON.parse(readFileSync(path, "utf-8")) as Partial<WebConfig> & { apiKey?: unknown };
+		const declared = Array.isArray(raw.apiKeys)
+			? raw.apiKeys
+			: typeof raw.apiKey === "string"
+				? [raw.apiKey]
+				: [];
+		const apiKeys = [...new Set(declared.map((k) => (typeof k === "string" ? k.trim() : "")).filter(Boolean))];
 		return {
 			cfg: {
 				enabled: raw.enabled === true,
-				apiKey: typeof raw.apiKey === "string" ? raw.apiKey.trim() : "",
+				apiKeys,
 			},
 			parseError: null,
 		};
@@ -177,6 +198,11 @@ export default function webExtension(pi: ExtensionAPI) {
 	let webFlagExplicit = false;
 	let webFlagOverride: boolean | undefined;
 
+	// In-memory rotation pointer: starts at 0 on every session load, sticks
+	// to the last key that worked, and is advanced past keys that fail with
+	// 401/403/429. Deliberately never persisted (see header comment).
+	let currentKeyIndex = 0;
+
 	pi.registerFlag("web", {
 		description:
 			"Enable websearch/webfetch for this run only: --web (on) or --web=false (off). Omit to use the /web switch; in print/JSON mode web defaults to off",
@@ -190,8 +216,8 @@ export default function webExtension(pi: ExtensionAPI) {
 	}
 
 	function isEnabled(cfg: WebConfig): boolean {
-		if (webFlagOverride !== undefined) return webFlagOverride && cfg.apiKey.length > 0;
-		return cfg.enabled && cfg.apiKey.length > 0;
+		if (webFlagOverride !== undefined) return webFlagOverride && hasKeys(cfg);
+		return cfg.enabled && hasKeys(cfg);
 	}
 
 	function applyState(cfg: WebConfig, ctx?: ExtensionContext): void {
@@ -219,10 +245,73 @@ export default function webExtension(pi: ExtensionAPI) {
 		if (webFlagOverride === undefined && !cfg.enabled) {
 			return "Error: web tools are disabled by the /web master switch. Run /web on to enable websearch and webfetch.";
 		}
-		if (!cfg.apiKey) {
-			return "Error: no TinyFish API key configured. Run /web key to set one.";
+		if (!hasKeys(cfg)) {
+			return "Error: no TinyFish API keys configured. Run /web key to add one.";
 		}
 		return null;
+	}
+
+	type RotationResult =
+		| { ok: true; bodyText: string; keyIndex: number }
+		| { ok: false; kind: "http"; status: number; bodyText: string; keyIndex: number; exhausted: boolean }
+		| { ok: false; kind: "network"; message: string };
+
+	/**
+	 * Run `buildRequest(key)` against the configured keys in rotation order,
+	 * starting at the in-memory pointer. 401/403/429 advance to the next key
+	 * within the same call (at most one full cycle); the pointer then sticks
+	 * to the key that worked. Other HTTP errors and network failures return
+	 * immediately - rotating cannot help those. If every key fails, the
+	 * pointer is restored to where this call started.
+	 */
+	async function requestWithRotation(
+		cfg: WebConfig,
+		buildRequest: (apiKey: string) => Promise<Response>,
+	): Promise<RotationResult> {
+		const keys = cfg.apiKeys;
+		const start = ((currentKeyIndex % keys.length) + keys.length) % keys.length;
+		let lastStatus = 0;
+		let lastBody = "";
+		let lastIndex = start;
+		for (let attempt = 0; attempt < keys.length; attempt++) {
+			const index = (start + attempt) % keys.length;
+			let response: Response;
+			try {
+				response = await buildRequest(keys[index]);
+			} catch (err) {
+				return { ok: false, kind: "network", message: err instanceof Error ? err.message : String(err) };
+			}
+			const bodyText = await response.text();
+			if (response.ok) {
+				currentKeyIndex = index;
+				return { ok: true, bodyText, keyIndex: index };
+			}
+			lastStatus = response.status;
+			lastBody = bodyText;
+			lastIndex = index;
+			if (response.status !== 401 && response.status !== 403 && response.status !== 429) {
+				return { ok: false, kind: "http", status: response.status, bodyText, keyIndex: index, exhausted: false };
+			}
+		}
+		currentKeyIndex = start;
+		return { ok: false, kind: "http", status: lastStatus, bodyText: lastBody, keyIndex: lastIndex, exhausted: true };
+	}
+
+	function rotationErrorResult(prefix: string, cfg: WebConfig, result: RotationResult): ReturnType<typeof errorResult> {
+		if (!result.ok && result.kind === "network") {
+			return errorResult(`Error: ${prefix} request failed: ${result.message}`);
+		}
+		if (!result.ok) {
+			const usedKey = cfg.apiKeys[result.keyIndex] ?? "";
+			const snippet = result.bodyText.slice(0, 500).replaceAll(usedKey, "****");
+			const exhaustedNote = result.exhausted
+				? ` All ${cfg.apiKeys.length} configured API key(s) failed; last failure shown.`
+				: "";
+			return errorResult(
+				`Error: TinyFish ${prefix} failed (HTTP ${result.status}): ${snippet || "unknown error"}.${httpErrorHint(result.status)}${exhaustedNote}`,
+			);
+		}
+		return errorResult(`Error: ${prefix} failed unexpectedly.`);
 	}
 
 	// --- websearch -------------------------------------------------------
@@ -279,25 +368,16 @@ export default function webExtension(pi: ExtensionAPI) {
 			const searchParams = new URLSearchParams({ query, page: String(page) });
 			if (params.purpose?.trim()) searchParams.set("purpose", params.purpose.trim());
 
-			let response: Response;
-			try {
-				response = await fetchWithTimeout(
+			const rotated = await requestWithRotation(cfg, (apiKey) =>
+				fetchWithTimeout(
 					`${SEARCH_URL}?${searchParams.toString()}`,
-					{ method: "GET", headers: { "X-API-Key": cfg.apiKey } },
+					{ method: "GET", headers: { "X-API-Key": apiKey } },
 					signal,
 					SEARCH_TIMEOUT_MS,
-				);
-			} catch (err) {
-				return errorResult(`Error: websearch request failed: ${err instanceof Error ? err.message : String(err)}`);
-			}
-
-			const bodyText = await response.text();
-			if (!response.ok) {
-				const snippet = bodyText.slice(0, 500).replaceAll(cfg.apiKey, "****");
-				return errorResult(
-					`Error: TinyFish search failed (HTTP ${response.status}): ${snippet || response.statusText}.${httpErrorHint(response.status)}`,
-				);
-			}
+				),
+			);
+			if (!rotated.ok) return rotationErrorResult("search", cfg, rotated);
+			const bodyText = rotated.bodyText;
 
 			let data: { query?: string; total_results?: number; page?: number; results?: WebSearchResultItem[] };
 			try {
@@ -401,29 +481,20 @@ export default function webExtension(pi: ExtensionAPI) {
 			}
 			const format = params.format ?? "markdown";
 
-			let response: Response;
-			try {
-				response = await fetchWithTimeout(
+			const rotated = await requestWithRotation(cfg, (apiKey) =>
+				fetchWithTimeout(
 					FETCH_URL,
 					{
 						method: "POST",
-						headers: { "X-API-Key": cfg.apiKey, "Content-Type": "application/json" },
+						headers: { "X-API-Key": apiKey, "Content-Type": "application/json" },
 						body: JSON.stringify({ urls: [url], format }),
 					},
 					signal,
 					FETCH_TIMEOUT_MS,
-				);
-			} catch (err) {
-				return errorResult(`Error: webfetch request failed: ${err instanceof Error ? err.message : String(err)}`);
-			}
-
-			const bodyText = await response.text();
-			if (!response.ok) {
-				const snippet = bodyText.slice(0, 500).replaceAll(cfg.apiKey, "****");
-				return errorResult(
-					`Error: TinyFish fetch failed (HTTP ${response.status}): ${snippet || response.statusText}.${httpErrorHint(response.status)}`,
-				);
-			}
+				),
+			);
+			if (!rotated.ok) return rotationErrorResult("fetch", cfg, rotated);
+			const bodyText = rotated.bodyText;
 
 			let data: { results?: WebFetchResultItem[]; errors?: WebFetchErrorItem[]; request_id?: string };
 			try {
@@ -493,21 +564,29 @@ export default function webExtension(pi: ExtensionAPI) {
 
 	// --- /web command ------------------------------------------------------
 
-	const USAGE = "Usage: /web | /web on | /web off | /web key [value|clear]";
+	const USAGE = "Usage: /web | /web on | /web off | /web key [add <key>|list|remove <n>|clear|<key>]";
+
+	function activeKeyPosition(cfg: WebConfig): number {
+		return cfg.apiKeys.length === 0 ? -1 : ((currentKeyIndex % cfg.apiKeys.length) + cfg.apiKeys.length) % cfg.apiKeys.length;
+	}
 
 	function showStatus(cfg: WebConfig, ctx: ExtensionContext): void {
 		const active = pi.getActiveTools();
 		const toolsActive = TOOL_NAMES.every((t) => active.includes(t));
-		const configState = !cfg.enabled ? "off" : cfg.apiKey ? "on" : "on (no API key — tools inactive)";
+		const configState = !cfg.enabled ? "off" : hasKeys(cfg) ? "on" : "on (no API keys — tools inactive)";
 		const state = webFlagExplicit
-			? `${webFlagOverride && cfg.apiKey ? "on" : "off"} (this session only, --web flag; persisted config: ${configState})`
+			? `${webFlagOverride && hasKeys(cfg) ? "on" : "off"} (this session only, --web flag; persisted config: ${configState})`
 			: webFlagOverride === false
 				? `off (CLI default for this run; persisted config: ${configState})`
 				: configState;
+		const activePos = activeKeyPosition(cfg);
+		const keysLine = hasKeys(cfg)
+			? `API keys: ${cfg.apiKeys.length} configured (active #${activePos + 1} ${maskedKey(cfg.apiKeys[activePos])}; stored in ${configPath()})`
+			: `API keys: none configured (stored in ${configPath()})`;
 		ctx.ui.notify(
 			[
 				`Web tools: ${state}`,
-				`API key: ${maskedKey(cfg.apiKey)} (stored in ${configPath()})`,
+				keysLine,
 				`Tools active: ${toolsActive ? "websearch, webfetch" : "none"}`,
 				"Use /web on, /web off, /web key to change.",
 			].join("\n"),
@@ -515,13 +594,17 @@ export default function webExtension(pi: ExtensionAPI) {
 		);
 	}
 
-	function setApiKey(cfg: WebConfig, key: string, ctx: ExtensionContext): void {
+	function addApiKey(cfg: WebConfig, key: string, ctx: ExtensionContext): void {
 		const trimmed = key.trim();
 		if (!trimmed) {
 			ctx.ui.notify("API key must not be empty; no change made.", "warning");
 			return;
 		}
-		cfg.apiKey = trimmed;
+		if (cfg.apiKeys.includes(trimmed)) {
+			ctx.ui.notify(`TinyFish API key ${maskedKey(trimmed)} is already configured.`, "info");
+			return;
+		}
+		cfg.apiKeys.push(trimmed);
 		saveConfig(cfg);
 		applyState(cfg, ctx);
 		const suffix = webFlagExplicit
@@ -531,11 +614,148 @@ export default function webExtension(pi: ExtensionAPI) {
 			: cfg.enabled
 				? "Web tools are active."
 				: "Run /web on to enable websearch and webfetch.";
-		ctx.ui.notify(`TinyFish API key saved (${maskedKey(trimmed)}). ${suffix}`, "info");
+		ctx.ui.notify(`TinyFish API key added (${maskedKey(trimmed)}); ${cfg.apiKeys.length} configured. ${suffix}`, "info");
+	}
+
+	function listApiKeys(cfg: WebConfig, ctx: ExtensionContext): void {
+		if (!hasKeys(cfg)) {
+			ctx.ui.notify("No TinyFish API keys configured. Run /web key to add one.", "warning");
+			return;
+		}
+		const activePos = activeKeyPosition(cfg);
+		const lines = cfg.apiKeys.map((k, i) => `${i + 1}. ${maskedKey(k)}${i === activePos ? " (active this session)" : ""}`);
+		ctx.ui.notify([`TinyFish API keys (stored in ${configPath()}):`, ...lines].join("\n"), "info");
+	}
+
+	function removeApiKey(cfg: WebConfig, rawIndex: string, ctx: ExtensionContext): void {
+		const n = Number(rawIndex);
+		if (!Number.isInteger(n) || n < 1 || n > cfg.apiKeys.length) {
+			ctx.ui.notify(`No API key #${rawIndex}. Run /web key list to see the configured keys.`, "error");
+			return;
+		}
+		const index = n - 1;
+		const [removed] = cfg.apiKeys.splice(index, 1);
+		if (cfg.apiKeys.length === 0) currentKeyIndex = 0;
+		else if (index < currentKeyIndex) currentKeyIndex -= 1;
+		if (cfg.apiKeys.length > 0) currentKeyIndex %= cfg.apiKeys.length;
+		saveConfig(cfg);
+		applyState(cfg, ctx);
+		ctx.ui.notify(
+			`TinyFish API key #${n} (${maskedKey(removed)}) removed; ${cfg.apiKeys.length} configured.`,
+			"info",
+		);
+	}
+
+	type KeyPanelSelection = { type: "key"; index: number } | { type: "add" };
+
+	/** Panel cursor position, preserved across panel -> dialog -> panel trips. */
+	interface KeyPanelState {
+		selectedIndex: number;
+	}
+
+	/** Management panel for `/web key`: one row per key plus an Add row. */
+	class WebKeyPanel extends Container {
+		readonly capturesViewportInput = true;
+		private static readonly MAX_VISIBLE = 10;
+		private keys: string[];
+		private activePos: number;
+		private rowCount: number;
+		private selectedIndex: number;
+		private theme: Theme;
+		private keybindings: KeybindingsManager;
+		private done: (selection: KeyPanelSelection | null) => void;
+		private state: KeyPanelState;
+		private listContainer = new Container();
+
+		constructor(
+			theme: Theme,
+			keybindings: KeybindingsManager,
+			done: (selection: KeyPanelSelection | null) => void,
+			cfg: WebConfig,
+			activePos: number,
+			state: KeyPanelState,
+		) {
+			super();
+			this.theme = theme;
+			this.keybindings = keybindings;
+			this.done = done;
+			this.keys = cfg.apiKeys;
+			this.activePos = activePos;
+			this.state = state;
+			this.rowCount = cfg.apiKeys.length + 1;
+			this.selectedIndex = Math.max(0, Math.min(state.selectedIndex, this.rowCount - 1));
+
+			this.addChild(new Text(theme.fg("accent", "TinyFish API keys"), 0, 0));
+			this.addChild(new Spacer(1));
+			this.addChild(new Text(theme.fg("muted", "The ✓ key is the active rotation start for this session (not persisted)."), 0, 0));
+			this.addChild(new Spacer(1));
+			this.addChild(this.listContainer);
+			this.addChild(new Spacer(1));
+			this.addChild(new Text(theme.fg("dim", "  ↑↓ navigate · enter select · esc close"), 0, 0));
+			this.updateList();
+		}
+
+		private confirmSelected(): void {
+			if (this.selectedIndex < this.keys.length) this.done({ type: "key", index: this.selectedIndex });
+			else this.done({ type: "add" });
+		}
+
+		private updateList(): void {
+			const theme = this.theme;
+			const maxVisible = WebKeyPanel.MAX_VISIBLE;
+			this.listContainer.clear();
+			if (this.keys.length === 0) {
+				this.listContainer.addChild(new Text(theme.fg("muted", "  No API keys configured."), 0, 0));
+			}
+			const startIndex = Math.max(0, Math.min(this.selectedIndex - Math.floor(maxVisible / 2), this.rowCount - maxVisible));
+			const endIndex = Math.min(startIndex + maxVisible, this.rowCount);
+			for (let i = startIndex; i < endIndex; i++) {
+				const isSelected = i === this.selectedIndex;
+				const cursor = isSelected ? theme.fg("accent", "→ ") : "  ";
+				if (i < this.keys.length) {
+					const keyText = isSelected ? theme.fg("accent", maskedKey(this.keys[i])) : maskedKey(this.keys[i]);
+					const activeMarker = i === this.activePos ? theme.fg("accent", " ✓") : "";
+					this.listContainer.addChild(new Text(`${cursor}${i + 1}. ${keyText}${activeMarker}`, 0, 0));
+				} else {
+					const addText = isSelected ? theme.fg("accent", "+ Add a key…") : theme.fg("muted", "+ Add a key…");
+					this.listContainer.addChild(new Text(`  ${addText}`, 0, 0));
+				}
+			}
+			if (startIndex > 0 || endIndex < this.rowCount) {
+				this.listContainer.addChild(new Text(theme.fg("muted", `  (${this.selectedIndex + 1}/${this.rowCount})`), 0, 0));
+			}
+			this.listContainer.addChild(new Spacer(1));
+			const detail =
+				this.selectedIndex < this.keys.length
+					? `  #${this.selectedIndex + 1} ${maskedKey(this.keys[this.selectedIndex])} · stored in ${configPath()}`
+					: "  Add a new TinyFish API key";
+			this.listContainer.addChild(new Text(theme.fg("muted", detail), 0, 0));
+			this.state.selectedIndex = this.selectedIndex;
+		}
+
+		handleInput(data: string): void {
+			const kb = this.keybindings;
+			const pageIndex = getSelectPageIndex(kb, data, this.selectedIndex, this.rowCount, WebKeyPanel.MAX_VISIBLE);
+			if (kb.matches(data, "tui.select.up")) {
+				this.selectedIndex = this.selectedIndex === 0 ? this.rowCount - 1 : this.selectedIndex - 1;
+				this.updateList();
+			} else if (kb.matches(data, "tui.select.down")) {
+				this.selectedIndex = this.selectedIndex === this.rowCount - 1 ? 0 : this.selectedIndex + 1;
+				this.updateList();
+			} else if (pageIndex !== undefined) {
+				if (pageIndex === this.selectedIndex) return;
+				this.selectedIndex = pageIndex;
+				this.updateList();
+			} else if (kb.matches(data, "tui.select.confirm")) {
+				this.confirmSelected();
+			} else if (kb.matches(data, "tui.select.cancel")) {
+				this.done(null);
+			}
+		}
 	}
 
 	pi.registerCommand("web", {
-		description: "Web tools (TinyFish): status, /web on|off master switch, /web key [value|clear]",
+		description: "Web tools (TinyFish): status, /web on|off master switch, /web key for the management panel",
 		handler: async (args, ctx) => {
 			const { cfg, parseError } = loadConfig();
 			if (parseError) {
@@ -551,8 +771,8 @@ export default function webExtension(pi: ExtensionAPI) {
 			const sub = parts[0].toLowerCase();
 
 			if (sub === "on") {
-				if (!cfg.apiKey) {
-					ctx.ui.notify("No TinyFish API key set. Run /web key first; web tools remain disabled.", "warning");
+				if (!hasKeys(cfg)) {
+					ctx.ui.notify("No TinyFish API keys set. Run /web key first; web tools remain disabled.", "warning");
 					return;
 				}
 				if (webFlagExplicit) {
@@ -584,30 +804,90 @@ export default function webExtension(pi: ExtensionAPI) {
 
 			if (sub === "key") {
 				const rest = parts.slice(1);
-				if (rest.length > 0 && rest[0].toLowerCase() === "clear") {
-					cfg.apiKey = "";
+				const keySub = rest[0]?.toLowerCase();
+				if (keySub === "clear") {
+					cfg.apiKeys = [];
+					currentKeyIndex = 0;
 					cfg.enabled = false;
 					webFlagOverride = false;
 					saveConfig(cfg);
 					applyState(cfg, ctx);
-					ctx.ui.notify("TinyFish API key cleared; web tools disabled.", "info");
+					ctx.ui.notify("TinyFish API keys cleared; web tools disabled.", "info");
+					return;
+				}
+				if (keySub === "list") {
+					listApiKeys(cfg, ctx);
+					return;
+				}
+				if (keySub === "add") {
+					if (rest.length < 2) {
+						ctx.ui.notify(`No key given.\n${USAGE}`, "error");
+						return;
+					}
+					addApiKey(cfg, rest.slice(1).join(" "), ctx);
+					return;
+				}
+				if (keySub === "remove") {
+					if (rest.length < 2) {
+						ctx.ui.notify(`No key number given.\n${USAGE}`, "error");
+						return;
+					}
+					removeApiKey(cfg, rest[1], ctx);
 					return;
 				}
 				if (rest.length > 0) {
-					setApiKey(cfg, rest.join(" "), ctx);
+					addApiKey(cfg, rest.join(" "), ctx);
 					return;
 				}
-				if (!ctx.hasUI) {
-					ctx.ui.notify("UI not available here. Set the key with /web key <value>.", "error");
+				// Bare /web key: management panel in the TUI (Esc in the panel
+				// exits; returning from add/delete/make-active goes back to
+				// the panel). Outside the TUI, fall back to the plain prompt.
+				if (ctx.mode !== "tui") {
+					if (!ctx.hasUI) {
+						ctx.ui.notify("UI not available here. Add the key with /web key <value>.", "error");
+						return;
+					}
+					const entered = await ctx.ui.input("TinyFish API key", "Paste your TinyFish API key");
+					if (entered === undefined || !entered.trim()) {
+						ctx.ui.notify("No change: no API key entered.", "info");
+						return;
+					}
+					addApiKey(cfg, entered, ctx);
 					return;
 				}
-				const entered = await ctx.ui.input("TinyFish API key", "Paste your TinyFish API key");
-				if (entered === undefined || !entered.trim()) {
-					ctx.ui.notify("No change: no API key entered.", "info");
-					return;
+				const panelState: KeyPanelState = { selectedIndex: Math.max(0, activeKeyPosition(cfg)) };
+				for (;;) {
+					const { cfg: freshCfg, parseError: freshParseError } = loadConfig();
+					if (freshParseError) {
+						ctx.ui.notify(`Warning: could not parse ${configPath()} (${freshParseError}); fix or delete the file.`, "warning");
+						return;
+					}
+					const selection = await ctx.ui.custom<KeyPanelSelection | null>((_tui, theme, keybindings, done) =>
+						new WebKeyPanel(theme, keybindings, done, freshCfg, activeKeyPosition(freshCfg), panelState),
+					);
+					if (!selection) return;
+					if (selection.type === "add") {
+						const entered = await ctx.ui.input("TinyFish API key", "Paste your TinyFish API key");
+						if (entered === undefined || !entered.trim()) continue;
+						addApiKey(freshCfg, entered, ctx);
+						continue;
+					}
+					const keyLabel = `#${selection.index + 1} ${maskedKey(freshCfg.apiKeys[selection.index] ?? "")}`;
+					const action = await ctx.ui.select(`TinyFish API key ${keyLabel}`, [
+						"Delete this key",
+						"Make active (this session)",
+						"Cancel",
+					]);
+					if (action === undefined || action === "Cancel") continue;
+					if (action === "Make active (this session)") {
+						currentKeyIndex = selection.index;
+						ctx.ui.notify(`Key ${keyLabel} is now the active rotation start for this session (not persisted).`, "info");
+						continue;
+					}
+					const confirmed = await ctx.ui.confirm(`Delete TinyFish API key ${keyLabel}?`, "It will be removed from web.json.");
+					if (!confirmed) continue;
+					removeApiKey(freshCfg, String(selection.index + 1), ctx);
 				}
-				setApiKey(cfg, entered, ctx);
-				return;
 			}
 
 			ctx.ui.notify(`Unknown /web subcommand "${parts[0]}".\n${USAGE}`, "error");
@@ -628,10 +908,10 @@ export default function webExtension(pi: ExtensionAPI) {
 			ctx.ui.setStatus("web", undefined);
 			return;
 		}
-		if (webFlagOverride === true && !cfg.apiKey) {
-			ctx.ui.notify("Web tools were requested via --web but no TinyFish API key is set. Run /web key to set one.", "warning");
-		} else if (webFlagOverride === undefined && cfg.enabled && !cfg.apiKey) {
-			ctx.ui.notify("Web tools are marked enabled but no TinyFish API key is set. Run /web key to set one.", "warning");
+		if (webFlagOverride === true && !hasKeys(cfg)) {
+			ctx.ui.notify("Web tools were requested via --web but no TinyFish API keys are set. Run /web key to add one.", "warning");
+		} else if (webFlagOverride === undefined && cfg.enabled && !hasKeys(cfg)) {
+			ctx.ui.notify("Web tools are marked enabled but no TinyFish API keys are set. Run /web key to add one.", "warning");
 		}
 		applyState(cfg, ctx);
 	});

@@ -20,7 +20,8 @@ setup keeps the surface small:
   8 distinct managed tools in total, swapped per agent;
 - retries, cache warming, telemetry, and startup notices off;
 - optional TinyFish-backed `websearch`/`webfetch` tools behind a single
-  `/web on|off` master switch (off by default, one API key, stored only in
+  `/web on|off` master switch (off by default, multiple API keys with
+  in-memory rotation on 401/403/429, stored only in
   `~/.pi/agent/web.json`);
 - credentials, sessions, and runtime caches are never committed.
 
@@ -69,7 +70,7 @@ than replacing wholesale: repo values win, except an existing target's
 shipped `settings.json` therefore intentionally omits provider/model/package
 selection, so each machine keeps its own. The TinyFish key for `websearch`/
 `webfetch` similarly lives outside the repo in `~/.pi/agent/web.json`
-(`{"enabled": bool, "apiKey": "..."}`, written with `0600` permissions);
+(`{"enabled": bool, "apiKeys": ["..."]}`, written with `0600` permissions);
 `install.sh` never creates or overwrites it, and `uninstall.sh` leaves it
 in place for you to delete manually. Authenticate providers yourself
 (`pi auth` or environment keys) and recreate any custom providers in
@@ -90,11 +91,14 @@ In-session:
 - `/todos` — list the captured plan steps
 - `/todos hide` / `/todos show` — toggle the one-line widget
 - `/todos clear` — reset plan tracking manually
-- `/web` — show web tool status (switch, masked API key, active tools)
+- `/web` — show web tool status (switch, masked API keys, active tools)
 - `/web on` / `/web off` — master switch for both `websearch` and `webfetch`
-- `/web key` — prompt to set the TinyFish API key; `/web key <value>` sets it
-  directly (the value lands in the transcript — prefer the prompt);
-  `/web key clear` removes the key and disables the web tools
+- `/web key` — open the key management panel (TUI): list masked keys,
+  add a key, delete one, or make one the active rotation start for this
+  session; `/web key <value>` adds a key directly (the value lands in the
+  transcript — prefer the panel/prompt);
+  `/web key list` shows masked keys, `/web key remove <n>` removes one,
+  `/web key clear` removes all keys and disables the web tools
 - `/context` — open a `/model`-style selector (all models from configured
   providers with their context lengths; type to fuzzy-filter, ↑/↓ to move,
   Enter to pick, then type the new value)
@@ -186,8 +190,9 @@ searching.
   rate when no streaming spans were measured).
 - `extensions/web.ts` — TinyFish-backed `websearch` and `webfetch` tools
   (`GET https://api.search.tinyfish.ai`, `POST https://api.fetch.tinyfish.ai`,
-  `X-API-Key` header) behind the `/web` command's master switch and single
-  API key stored in `~/.pi/agent/web.json`. Off by default; `webfetch` output
+  `X-API-Key` header) behind the `/web` command's master switch and the API
+  key list in `~/.pi/agent/web.json` (legacy single `apiKey` migrated on
+  load; rotation pointer is session-memory only). Off by default; `webfetch` output
   is capped at 30,000 characters per call. TinyFish serves a fixed 10
   results per page, so `websearch` exposes `page` (0-10) for deeper results
   and `limit` (1-10) to trim a page down.
