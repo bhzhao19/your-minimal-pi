@@ -35,7 +35,7 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
@@ -527,6 +527,31 @@ export default function loopExtension(pi: ExtensionAPI) {
 		updateStatus();
 	}
 
+	// Shared execute prelude: scheduling tools also refuse under PI_DISABLE_CRON; read tools stay available there.
+	function guardTools(ctx: ExtensionContext, scheduling: boolean) {
+		ctxRef = ctx;
+		if (scheduling && cronDisabled()) return errorResult(disabledMsg);
+		if (!loopEnabled) return errorResult(offMsg);
+		return null;
+	}
+
+	type RenderResultFn = NonNullable<ToolDefinition["renderResult"]>;
+	type RenderCallFn = NonNullable<ToolDefinition["renderCall"]>;
+
+	function simpleRenderResult(result: Parameters<RenderResultFn>[0], options: Parameters<RenderResultFn>[1], theme: Parameters<RenderResultFn>[2], colorErrors = true): Text {
+		const details = result.details as { error?: string } | undefined;
+		const text = result.content[0];
+		const body = text?.type === "text" ? text.text : "";
+		if (colorErrors && details?.error) return new Text(theme.fg("warning", body), 0, 0);
+		if (!options.expanded) return new Text("", 0, 0);
+		return new Text(body, 0, 0);
+	}
+
+	function toolCallRender(name: string, mutedText: string, theme: Parameters<RenderCallFn>[1]): Text {
+		const title = theme.fg("toolTitle", theme.bold(name));
+		return new Text(mutedText ? title + theme.fg("muted", mutedText) : title, 0, 0);
+	}
+
 	// --- CronCreate ---------------------------------------------------------
 
 	const CronCreateParams = Type.Object({
@@ -549,9 +574,8 @@ export default function loopExtension(pi: ExtensionAPI) {
 
 		defaultActive: false,
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-			ctxRef = ctx;
-			if (cronDisabled()) return errorResult(disabledMsg);
-			if (!loopEnabled) return errorResult(offMsg);
+			const blocked = guardTools(ctx, true);
+			if (blocked) return blocked;
 			const cap = capError();
 			if (cap) return errorResult(cap);
 			const prompt = params.prompt.trim();
@@ -597,16 +621,9 @@ export default function loopExtension(pi: ExtensionAPI) {
 		renderCall(args, theme) {
 			const cron = typeof args.cron === "string" ? args.cron : "";
 			const prompt = typeof args.prompt === "string" ? args.prompt : "";
-			return new Text(theme.fg("toolTitle", theme.bold("CronCreate ")) + theme.fg("muted", `${cron} · ${trunc(prompt, 60)}`), 0, 0);
+			return toolCallRender("CronCreate ", `${cron} · ${trunc(prompt, 60)}`, theme);
 		},
-		renderResult(result, options, theme) {
-			const details = result.details as { error?: string } | undefined;
-			const text = result.content[0];
-			const body = text?.type === "text" ? text.text : "";
-			if (details?.error) return new Text(theme.fg("warning", body), 0, 0);
-			if (!options.expanded) return new Text("", 0, 0);
-			return new Text(body, 0, 0);
-		},
+		renderResult: (result, options, theme) => simpleRenderResult(result, options, theme),
 	});
 
 	function sortedTasks(): LoopTask[] {
@@ -644,8 +661,8 @@ export default function loopExtension(pi: ExtensionAPI) {
 		defaultActive: false,
 
 		async execute(_toolCallId, _params, _signal, _onUpdate, ctx) {
-			ctxRef = ctx;
-			if (!loopEnabled) return errorResult(offMsg);
+			const blocked = guardTools(ctx, false);
+			if (blocked) return blocked;
 			const list = sortedTasks();
 			const text = formatTaskList();
 			return {
@@ -654,15 +671,9 @@ export default function loopExtension(pi: ExtensionAPI) {
 			};
 		},
 
-		renderCall(_args, theme) {
-			return new Text(theme.fg("toolTitle", theme.bold("CronList")), 0, 0);
-		},
-		renderResult(result, options, theme) {
-			const text = result.content[0];
-			const body = text?.type === "text" ? text.text : "";
-			if (!options.expanded) return new Text("", 0, 0);
-			return new Text(body, 0, 0);
-		},
+		renderCall: (_args, theme) => toolCallRender("CronList", "", theme),
+		// CronList historically does not warning-color errors; keep that.
+		renderResult: (result, options, theme) => simpleRenderResult(result, options, theme, false),
 	});
 
 	// --- CronDelete ---------------------------------------------------------
@@ -678,8 +689,8 @@ export default function loopExtension(pi: ExtensionAPI) {
 		defaultActive: false,
 
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-			ctxRef = ctx;
-			if (!loopEnabled) return errorResult(offMsg);
+			const blocked = guardTools(ctx, false);
+			if (blocked) return blocked;
 			if (!cancelTask(params.id)) {
 				return errorResult(`Error: no scheduled task with id "${params.id}". Use CronList to see active tasks.`);
 			}
@@ -689,16 +700,9 @@ export default function loopExtension(pi: ExtensionAPI) {
 
 		renderCall(args, theme) {
 			const id = typeof args.id === "string" ? args.id : "";
-			return new Text(theme.fg("toolTitle", theme.bold("CronDelete ")) + theme.fg("muted", id), 0, 0);
+			return toolCallRender("CronDelete ", id, theme);
 		},
-		renderResult(result, options, theme) {
-			const details = result.details as { error?: string } | undefined;
-			const text = result.content[0];
-			const body = text?.type === "text" ? text.text : "";
-			if (details?.error) return new Text(theme.fg("warning", body), 0, 0);
-			if (!options.expanded) return new Text("", 0, 0);
-			return new Text(body, 0, 0);
-		},
+		renderResult: (result, options, theme) => simpleRenderResult(result, options, theme),
 	});
 
 	// --- ScheduleWakeup -----------------------------------------------------
@@ -722,9 +726,8 @@ export default function loopExtension(pi: ExtensionAPI) {
 		defaultActive: false,
 
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-			ctxRef = ctx;
-			if (cronDisabled()) return errorResult(disabledMsg);
-			if (!loopEnabled) return errorResult(offMsg);
+			const blocked = guardTools(ctx, true);
+			if (blocked) return blocked;
 
 			if (params.stop === true) {
 				let cancelled = 0;
@@ -770,16 +773,9 @@ export default function loopExtension(pi: ExtensionAPI) {
 		renderCall(args, theme) {
 			const delay = typeof args.delaySeconds === "number" ? `${args.delaySeconds}s` : "";
 			const reason = typeof args.reason === "string" ? args.reason : "";
-			return new Text(theme.fg("toolTitle", theme.bold("ScheduleWakeup ")) + theme.fg("muted", `${delay} · ${trunc(reason, 60)}`), 0, 0);
+			return toolCallRender("ScheduleWakeup ", `${delay} · ${trunc(reason, 60)}`, theme);
 		},
-		renderResult(result, options, theme) {
-			const details = result.details as { error?: string } | undefined;
-			const text = result.content[0];
-			const body = text?.type === "text" ? text.text : "";
-			if (details?.error) return new Text(theme.fg("warning", body), 0, 0);
-			if (!options.expanded) return new Text("", 0, 0);
-			return new Text(body, 0, 0);
-		},
+		renderResult: (result, options, theme) => simpleRenderResult(result, options, theme),
 	});
 
 	// --- /loop command ------------------------------------------------------

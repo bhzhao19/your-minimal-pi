@@ -35,7 +35,7 @@
 import { chmodSync, existsSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext, type Theme } from "@earendil-works/pi-coding-agent";
-import { Container, fuzzyFilter, getSelectPageIndex, Input, Spacer, Text, type KeybindingsManager } from "@earendil-works/pi-tui";
+import { Container, fuzzyFilter, getSelectPageIndex, Input, SelectList, Spacer, Text, type KeybindingsManager, type TUI } from "@earendil-works/pi-tui";
 
 const MAX_VISIBLE = 10;
 
@@ -145,153 +145,143 @@ interface SelectorState {
 	selectedKey: string | null;
 }
 
-class ContextSelector extends Container {
-	readonly capturesViewportInput = true;
-	private searchInput = new Input();
-	private listContainer = new Container();
-	private all: RegistryModel[];
-	private filtered: RegistryModel[];
-	private selectedIndex = 0;
-	private currentKey: string | null;
-	private theme: Theme;
-	private keybindings: KeybindingsManager;
-	private done: (model: RegistryModel | null) => void;
-	private state: SelectorState;
-	private _focused = false;
+function createContextSelector(
+	tui: TUI,
+	theme: Theme,
+	keybindings: KeybindingsManager,
+	done: (model: RegistryModel | null) => void,
+	models: RegistryModel[],
+	current: RegistryModel | undefined,
+	state: SelectorState,
+	hint: string,
+) {
+	const container = new Container();
+	const listContainer = new Container();
+	const detail = new Text("", 0, 0);
+	const searchInput = new Input();
+	if (state.query) searchInput.setValue(state.query);
+	const currentKey = current ? modelKey(current.provider, current.id) : null;
+	let filtered = state.query ? fuzzyFilter(models, state.query, (m) => `${m.provider}/${m.id} ${m.name ?? ""}`) : models;
 
-	get focused(): boolean {
-		return this._focused;
+	const describe = (m: RegistryModel | undefined) =>
+		m ? `  Model: ${m.provider}/${m.id} · contextWindow: ${formatValue(m.contextWindow)} (${m.contextWindow})` : "  No matching models";
+
+	let selectList: SelectList;
+	let selectedIndex = 0;
+
+	function syncSelection(itemValue: string): void {
+		const index = filtered.findIndex((m) => modelKey(m.provider, m.id) === itemValue);
+		if (index >= 0) {
+			selectedIndex = index;
+			state.selectedKey = itemValue;
+		}
+		detail.setText(theme.fg("muted", describe(filtered[selectedIndex])));
 	}
-	set focused(value: boolean) {
-		this._focused = value;
-		this.searchInput.focused = value;
+
+	function rebuildList(): void {
+		selectList = new SelectList(
+			filtered.map((m) => {
+				const isCurrent = modelKey(m.provider, m.id) === currentKey;
+				return {
+					value: modelKey(m.provider, m.id),
+					label: `${isCurrent ? "✓ " : ""}${m.id}${m.name && m.name !== m.id ? ` (${m.name})` : ""}`,
+					description: `${formatValue(m.contextWindow)} [${m.provider}]${isCurrent ? " · current" : ""}`,
+				};
+			}),
+			MAX_VISIBLE,
+			{
+				selectedPrefix: (text) => theme.fg("accent", text),
+				selectedText: (text) => theme.fg("accent", text),
+				description: (text) => theme.fg("muted", text),
+				scrollInfo: (text) => theme.fg("dim", text),
+				noMatch: (text) => theme.fg("warning", text),
+			},
+			{ minPrimaryColumnWidth: 40 },
+		);
+		selectList.onSelect = (item) => {
+			const model = filtered.find((m) => modelKey(m.provider, m.id) === item.value);
+			if (model) done(model);
+		};
+		selectList.onCancel = () => done(null);
+		selectList.onSelectionChange = (item) => syncSelection(item.value);
+		selectList.setSelectedIndex(Math.min(selectedIndex, Math.max(0, filtered.length - 1)));
+		listContainer.clear();
+		listContainer.addChild(selectList);
+		const selected = selectList.getSelectedItem();
+		if (selected) syncSelection(selected.value);
+		else detail.setText(theme.fg("muted", describe(undefined)));
 	}
 
-	constructor(
-		theme: Theme,
-		keybindings: KeybindingsManager,
-		done: (model: RegistryModel | null) => void,
-		models: RegistryModel[],
-		current: RegistryModel | undefined,
-		state: SelectorState,
-		hint: string,
-	) {
-		super();
-		this.theme = theme;
-		this.keybindings = keybindings;
-		this.done = done;
-		this.all = models;
-		this.filtered = models;
-		this.currentKey = current ? modelKey(current.provider, current.id) : null;
-		this.state = state;
-
-		this.addChild(new Text(theme.fg("accent", "Set context window"), 0, 0));
-		this.addChild(new Spacer(1));
-		this.addChild(new Text(theme.fg("muted", hint), 0, 0));
-		this.addChild(new Spacer(1));
-		this.searchInput.onSubmit = () => this.confirmSelected();
-		this.addChild(this.searchInput);
-		this.addChild(new Spacer(1));
-		this.addChild(this.listContainer);
-		this.addChild(new Spacer(1));
-		this.addChild(new Text(theme.fg("dim", "  ↑↓ navigate · enter change · esc cancel"), 0, 0));
-
-		if (state.query) this.searchInput.setValue(state.query);
-		this.filtered = state.query
-			? fuzzyFilter(models, state.query, (m) => `${m.provider}/${m.id} ${m.name ?? ""}`)
-			: models;
-		const byKey = (key: string | null) =>
-			key ? this.filtered.findIndex((m) => modelKey(m.provider, m.id) === key) : -1;
+	// Initial selection: previously selected model, else the current one, else first.
+	{
+		const byKey = (key: string | null) => (key ? filtered.findIndex((m) => modelKey(m.provider, m.id) === key) : -1);
 		let index = byKey(state.selectedKey);
-		if (index < 0) index = byKey(this.currentKey);
-		this.selectedIndex = index >= 0 ? index : 0;
-		this.updateList();
+		if (index < 0) index = byKey(currentKey);
+		selectedIndex = index >= 0 ? index : 0;
 	}
+	rebuildList();
 
-	private selectedModel(): RegistryModel | undefined {
-		return this.filtered[this.selectedIndex];
-	}
-
-	private confirmSelected(): void {
-		const model = this.selectedModel();
-		if (model) this.done(model);
-	}
-
-	private filterModels(query: string): void {
-		this.state.query = query;
-		const preferred = this.selectedModel();
-		this.filtered = query
-			? fuzzyFilter(this.all, query, (m) => `${m.provider}/${m.id} ${m.name ?? ""}`)
-			: this.all;
+	function filterModels(query: string): void {
+		state.query = query;
+		const preferred = filtered[selectedIndex];
+		filtered = query ? fuzzyFilter(models, query, (m) => `${m.provider}/${m.id} ${m.name ?? ""}`) : models;
 		const preferredIndex = preferred
-			? this.filtered.findIndex((m) => modelKey(m.provider, m.id) === modelKey(preferred.provider, preferred.id))
+			? filtered.findIndex((m) => modelKey(m.provider, m.id) === modelKey(preferred.provider, preferred.id))
 			: -1;
-		this.selectedIndex = preferredIndex >= 0 ? preferredIndex : query ? 0 : Math.min(this.selectedIndex, Math.max(0, this.filtered.length - 1));
-		this.updateList();
+		selectedIndex = preferredIndex >= 0 ? preferredIndex : query ? 0 : Math.min(selectedIndex, Math.max(0, filtered.length - 1));
+		rebuildList();
 	}
 
-	private updateList(): void {
-		const theme = this.theme;
-		this.listContainer.clear();
-		const startIndex = Math.max(0, Math.min(this.selectedIndex - Math.floor(MAX_VISIBLE / 2), this.filtered.length - MAX_VISIBLE));
-		const endIndex = Math.min(startIndex + MAX_VISIBLE, this.filtered.length);
-		for (let i = startIndex; i < endIndex; i++) {
-			const item = this.filtered[i];
-			if (!item) continue;
-			const isSelected = i === this.selectedIndex;
-			const isCurrent = this.currentKey === modelKey(item.provider, item.id);
-			const cursor = isSelected ? theme.fg("accent", "→ ") : "  ";
-			const currentMarker = isCurrent ? theme.fg("accent", "✓ ") : "  ";
-			const modelText = isSelected ? theme.fg("accent", item.id) : item.id;
-			const nameText = item.name && item.name !== item.id ? theme.fg("muted", ` (${item.name})`) : "";
-			const providerBadge = theme.fg("muted", `[${item.provider}]`);
-			const contextText = theme.fg("muted", ` · ${formatValue(item.contextWindow)}`);
-			this.listContainer.addChild(new Text(`${cursor}${currentMarker}${modelText}${nameText} ${providerBadge}${contextText}`, 0, 0));
-		}
-		if (startIndex > 0 || endIndex < this.filtered.length) {
-			this.listContainer.addChild(new Text(theme.fg("muted", `  (${this.selectedIndex + 1}/${this.filtered.length})`), 0, 0));
-		}
-		if (this.filtered.length === 0) {
-			this.listContainer.addChild(new Text(theme.fg("muted", "  No matching models"), 0, 0));
-		} else {
-			const selected = this.selectedModel();
-			if (selected) {
-				this.listContainer.addChild(new Spacer(1));
-				this.listContainer.addChild(
-					new Text(theme.fg("muted", `  Model: ${selected.provider}/${selected.id} · contextWindow: ${formatValue(selected.contextWindow)} (${selected.contextWindow})`), 0, 0),
-				);
+	searchInput.onSubmit = () => {
+		const model = filtered[selectedIndex];
+		if (model) done(model);
+	};
+
+	container.addChild(new Text(theme.fg("accent", "Set context window"), 0, 0));
+	container.addChild(new Spacer(1));
+	container.addChild(new Text(theme.fg("muted", hint), 0, 0));
+	container.addChild(new Spacer(1));
+	container.addChild(searchInput);
+	container.addChild(new Spacer(1));
+	container.addChild(listContainer);
+	container.addChild(new Spacer(1));
+	container.addChild(detail);
+	container.addChild(new Spacer(1));
+	container.addChild(new Text(theme.fg("dim", "  ↑↓ navigate · enter change · esc cancel"), 0, 0));
+
+	return {
+		capturesViewportInput: true,
+		get focused() {
+			return searchInput.focused;
+		},
+		set focused(value: boolean) {
+			searchInput.focused = value;
+		},
+		render(width: number) {
+			return container.render(width);
+		},
+		invalidate() {
+			container.invalidate();
+		},
+		handleInput(data: string) {
+			const pageIndex = getSelectPageIndex(keybindings, data, selectedIndex, filtered.length, MAX_VISIBLE);
+			const isSelectKey =
+				keybindings.matches(data, "tui.select.up") ||
+				keybindings.matches(data, "tui.select.down") ||
+				pageIndex !== undefined ||
+				keybindings.matches(data, "tui.select.confirm") ||
+				keybindings.matches(data, "tui.select.cancel");
+			if (isSelectKey) {
+				selectList.handleInput(data);
+			} else {
+				const previousQuery = searchInput.getValue();
+				searchInput.handleInput(data);
+				const query = searchInput.getValue();
+				if (query !== previousQuery) filterModels(query);
 			}
-		}
-		const current = this.selectedModel();
-		if (current) this.state.selectedKey = modelKey(current.provider, current.id);
-	}
-
-	handleInput(data: string): void {
-		const kb = this.keybindings;
-		const pageIndex = getSelectPageIndex(kb, data, this.selectedIndex, this.filtered.length, MAX_VISIBLE);
-		if (kb.matches(data, "tui.select.up")) {
-			if (this.filtered.length === 0) return;
-			this.selectedIndex = this.selectedIndex === 0 ? this.filtered.length - 1 : this.selectedIndex - 1;
-			this.updateList();
-		} else if (kb.matches(data, "tui.select.down")) {
-			if (this.filtered.length === 0) return;
-			this.selectedIndex = this.selectedIndex === this.filtered.length - 1 ? 0 : this.selectedIndex + 1;
-			this.updateList();
-		} else if (pageIndex !== undefined) {
-			if (this.filtered.length === 0 || pageIndex === this.selectedIndex) return;
-			this.selectedIndex = pageIndex;
-			this.updateList();
-		} else if (kb.matches(data, "tui.select.confirm")) {
-			this.confirmSelected();
-		} else if (kb.matches(data, "tui.select.cancel")) {
-			this.done(null);
-		} else {
-			const previousQuery = this.searchInput.getValue();
-			this.searchInput.handleInput(data);
-			const query = this.searchInput.getValue();
-			if (query !== previousQuery) this.filterModels(query);
-		}
-	}
+			tui.requestRender();
+		},
+	};
 }
 
 const USAGE = "Usage: /context | /context <value> | /context <provider/modelId> <value>";
@@ -394,8 +384,8 @@ export default function contextExtension(pi: ExtensionAPI) {
 			const hint = scoped
 				? "Showing scoped models only (see /scoped-models). Use /login to add providers."
 				: "Only showing models from configured providers. Use /login to add providers.";
-			const selected = await ctx.ui.custom<RegistryModel | null>((_tui, theme, keybindings, done) =>
-				new ContextSelector(theme, keybindings, done, sorted, current, state, hint),
+			const selected = await ctx.ui.custom<RegistryModel | null>((tui, theme, keybindings, done) =>
+				createContextSelector(tui, theme, keybindings, done, sorted, current, state, hint),
 			);
 			if (!selected) return;
 

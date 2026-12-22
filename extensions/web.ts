@@ -36,9 +36,9 @@
 
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, Theme, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import { Container, getSelectPageIndex, Spacer, Text, type KeybindingsManager } from "@earendil-works/pi-tui";
+import { Container, SelectList, Spacer, Text, type SelectItem, type TUI } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 
 const TOOL_NAMES = ["websearch", "webfetch"] as const;
@@ -153,6 +153,24 @@ function errorResult(message: string) {
 		content: [{ type: "text" as const, text: message }],
 		details,
 	};
+}
+
+type ToolRenderResultFn = NonNullable<ToolDefinition["renderResult"]>;
+type ToolRenderFn = NonNullable<ToolDefinition["renderCall"]>;
+
+function toolRenderCall(name: string, mutedText: string, theme: Parameters<ToolRenderFn>[1]): Text {
+	const title = theme.fg("toolTitle", theme.bold(name));
+	return new Text(mutedText ? title + theme.fg("muted", mutedText) : title, 0, 0);
+}
+
+function toolRenderResult(result: Parameters<ToolRenderResultFn>[0], options: Parameters<ToolRenderResultFn>[1], theme: Parameters<ToolRenderResultFn>[2]): Text {
+	const details = result.details as { error?: string } | undefined;
+	const text = result.content[0];
+	const body = text?.type === "text" ? text.text : "";
+	if (details && "error" in details) return new Text(theme.fg("warning", body), 0, 0);
+	// Collapsed success shows nothing beyond the renderCall line; Ctrl+O expands.
+	if (!options.expanded) return new Text("", 0, 0);
+	return new Text(body, 0, 0);
 }
 
 function httpErrorHint(status: number): string {
@@ -426,18 +444,10 @@ export default function webExtension(pi: ExtensionAPI) {
 
 		renderCall(args, theme) {
 			const query = typeof args.query === "string" ? args.query : "";
-			return new Text(theme.fg("toolTitle", theme.bold("websearch ")) + theme.fg("muted", query), 0, 0);
+			return toolRenderCall("websearch ", query, theme);
 		},
 
-		renderResult(result, options, theme) {
-			const details = result.details as WebSearchDetails | WebErrorDetails | undefined;
-			const text = result.content[0];
-			const body = text?.type === "text" ? text.text : "";
-			if (details && "error" in details) return new Text(theme.fg("warning", body), 0, 0);
-			// Collapsed success shows nothing beyond the renderCall line; Ctrl+O expands.
-			if (!options.expanded) return new Text("", 0, 0);
-			return new Text(body, 0, 0);
-		},
+		renderResult: (result, options, theme) => toolRenderResult(result, options, theme),
 	});
 
 	// --- webfetch --------------------------------------------------------
@@ -548,18 +558,10 @@ export default function webExtension(pi: ExtensionAPI) {
 
 		renderCall(args, theme) {
 			const url = typeof args.url === "string" ? args.url : "";
-			return new Text(theme.fg("toolTitle", theme.bold("webfetch ")) + theme.fg("muted", url), 0, 0);
+			return toolRenderCall("webfetch ", url, theme);
 		},
 
-		renderResult(result, options, theme) {
-			const details = result.details as WebFetchDetails | WebErrorDetails | undefined;
-			const text = result.content[0];
-			const body = text?.type === "text" ? text.text : "";
-			if (details && "error" in details) return new Text(theme.fg("warning", body), 0, 0);
-			// Collapsed success shows nothing beyond the renderCall line; Ctrl+O expands.
-			if (!options.expanded) return new Text("", 0, 0);
-			return new Text(body, 0, 0);
-		},
+		renderResult: (result, options, theme) => toolRenderResult(result, options, theme),
 	});
 
 	// --- /web command ------------------------------------------------------
@@ -653,105 +655,78 @@ export default function webExtension(pi: ExtensionAPI) {
 		selectedIndex: number;
 	}
 
-	/** Management panel for `/web key`: one row per key plus an Add row. */
-	class WebKeyPanel extends Container {
-		readonly capturesViewportInput = true;
-		private static readonly MAX_VISIBLE = 10;
-		private keys: string[];
-		private activePos: number;
-		private rowCount: number;
-		private selectedIndex: number;
-		private theme: Theme;
-		private keybindings: KeybindingsManager;
-		private done: (selection: KeyPanelSelection | null) => void;
-		private state: KeyPanelState;
-		private listContainer = new Container();
-
-		constructor(
-			theme: Theme,
-			keybindings: KeybindingsManager,
-			done: (selection: KeyPanelSelection | null) => void,
-			cfg: WebConfig,
-			activePos: number,
-			state: KeyPanelState,
-		) {
-			super();
-			this.theme = theme;
-			this.keybindings = keybindings;
-			this.done = done;
-			this.keys = cfg.apiKeys;
-			this.activePos = activePos;
-			this.state = state;
-			this.rowCount = cfg.apiKeys.length + 1;
-			this.selectedIndex = Math.max(0, Math.min(state.selectedIndex, this.rowCount - 1));
-
-			this.addChild(new Text(theme.fg("accent", "TinyFish API keys"), 0, 0));
-			this.addChild(new Spacer(1));
-			this.addChild(new Text(theme.fg("muted", "The ✓ key is the active rotation start for this session (not persisted)."), 0, 0));
-			this.addChild(new Spacer(1));
-			this.addChild(this.listContainer);
-			this.addChild(new Spacer(1));
-			this.addChild(new Text(theme.fg("dim", "  ↑↓ navigate · enter select · esc close"), 0, 0));
-			this.updateList();
+	/** Management panel for `/web key`: one row per key plus an Add row, built on SelectList. */
+	function createWebKeyPanel(
+		tui: TUI,
+		theme: Theme,
+		done: (selection: KeyPanelSelection | null) => void,
+		cfg: WebConfig,
+		activePos: number,
+		state: KeyPanelState,
+	) {
+		const container = new Container();
+		container.addChild(new Text(theme.fg("accent", "TinyFish API keys"), 0, 0));
+		container.addChild(new Spacer(1));
+		container.addChild(new Text(theme.fg("muted", "The ✓ key is the active rotation start for this session (not persisted)."), 0, 0));
+		container.addChild(new Spacer(1));
+		if (cfg.apiKeys.length === 0) {
+			container.addChild(new Text(theme.fg("muted", "  No API keys configured."), 0, 0));
+			container.addChild(new Spacer(1));
 		}
 
-		private confirmSelected(): void {
-			if (this.selectedIndex < this.keys.length) this.done({ type: "key", index: this.selectedIndex });
-			else this.done({ type: "add" });
-		}
+		const items: SelectItem[] = [
+			...cfg.apiKeys.map((k, i) => ({
+				value: `key:${i}`,
+				label: `${i + 1}. ${maskedKey(k)}${i === activePos ? " ✓" : ""}`,
+				description: i === activePos ? "active this session" : undefined,
+			})),
+			{ value: "add", label: "+ Add a key…" },
+		];
+		const selectList = new SelectList(items, Math.min(items.length, 10), {
+			selectedPrefix: (text) => theme.fg("accent", text),
+			selectedText: (text) => theme.fg("accent", text),
+			description: (text) => theme.fg("muted", text),
+			scrollInfo: (text) => theme.fg("dim", text),
+			noMatch: (text) => theme.fg("warning", text),
+		});
+		const indexOfValue = (value: string) => (value === "add" ? cfg.apiKeys.length : Number(value.slice(4)));
+		const describe = (index: number) =>
+			index < cfg.apiKeys.length
+				? `  #${index + 1} ${maskedKey(cfg.apiKeys[index])} · stored in ${configPath()}`
+				: "  Add a new TinyFish API key";
+		const detail = new Text("", 0, 0);
+		const initialIndex = Math.max(0, Math.min(state.selectedIndex, items.length - 1));
+		selectList.setSelectedIndex(initialIndex);
+		state.selectedIndex = initialIndex;
+		detail.setText(theme.fg("muted", describe(initialIndex)));
+		selectList.onSelectionChange = (item) => {
+			const index = indexOfValue(item.value);
+			state.selectedIndex = index;
+			detail.setText(theme.fg("muted", describe(index)));
+		};
+		selectList.onSelect = (item) =>
+			done(item.value === "add" ? { type: "add" } : { type: "key", index: indexOfValue(item.value) });
+		selectList.onCancel = () => done(null);
 
-		private updateList(): void {
-			const theme = this.theme;
-			const maxVisible = WebKeyPanel.MAX_VISIBLE;
-			this.listContainer.clear();
-			if (this.keys.length === 0) {
-				this.listContainer.addChild(new Text(theme.fg("muted", "  No API keys configured."), 0, 0));
-			}
-			const startIndex = Math.max(0, Math.min(this.selectedIndex - Math.floor(maxVisible / 2), this.rowCount - maxVisible));
-			const endIndex = Math.min(startIndex + maxVisible, this.rowCount);
-			for (let i = startIndex; i < endIndex; i++) {
-				const isSelected = i === this.selectedIndex;
-				const cursor = isSelected ? theme.fg("accent", "→ ") : "  ";
-				if (i < this.keys.length) {
-					const keyText = isSelected ? theme.fg("accent", maskedKey(this.keys[i])) : maskedKey(this.keys[i]);
-					const activeMarker = i === this.activePos ? theme.fg("accent", " ✓") : "";
-					this.listContainer.addChild(new Text(`${cursor}${i + 1}. ${keyText}${activeMarker}`, 0, 0));
-				} else {
-					const addText = isSelected ? theme.fg("accent", "+ Add a key…") : theme.fg("muted", "+ Add a key…");
-					this.listContainer.addChild(new Text(`  ${addText}`, 0, 0));
-				}
-			}
-			if (startIndex > 0 || endIndex < this.rowCount) {
-				this.listContainer.addChild(new Text(theme.fg("muted", `  (${this.selectedIndex + 1}/${this.rowCount})`), 0, 0));
-			}
-			this.listContainer.addChild(new Spacer(1));
-			const detail =
-				this.selectedIndex < this.keys.length
-					? `  #${this.selectedIndex + 1} ${maskedKey(this.keys[this.selectedIndex])} · stored in ${configPath()}`
-					: "  Add a new TinyFish API key";
-			this.listContainer.addChild(new Text(theme.fg("muted", detail), 0, 0));
-			this.state.selectedIndex = this.selectedIndex;
-		}
+		container.addChild(selectList);
+		container.addChild(new Spacer(1));
+		container.addChild(detail);
+		container.addChild(new Spacer(1));
+		container.addChild(new Text(theme.fg("dim", "  ↑↓ navigate · enter select · esc close"), 0, 0));
 
-		handleInput(data: string): void {
-			const kb = this.keybindings;
-			const pageIndex = getSelectPageIndex(kb, data, this.selectedIndex, this.rowCount, WebKeyPanel.MAX_VISIBLE);
-			if (kb.matches(data, "tui.select.up")) {
-				this.selectedIndex = this.selectedIndex === 0 ? this.rowCount - 1 : this.selectedIndex - 1;
-				this.updateList();
-			} else if (kb.matches(data, "tui.select.down")) {
-				this.selectedIndex = this.selectedIndex === this.rowCount - 1 ? 0 : this.selectedIndex + 1;
-				this.updateList();
-			} else if (pageIndex !== undefined) {
-				if (pageIndex === this.selectedIndex) return;
-				this.selectedIndex = pageIndex;
-				this.updateList();
-			} else if (kb.matches(data, "tui.select.confirm")) {
-				this.confirmSelected();
-			} else if (kb.matches(data, "tui.select.cancel")) {
-				this.done(null);
-			}
-		}
+		return {
+			capturesViewportInput: selectList.capturesViewportInput,
+			render(width: number) {
+				return container.render(width);
+			},
+			invalidate() {
+				container.invalidate();
+			},
+			handleInput(data: string) {
+				selectList.handleInput(data);
+				tui.requestRender();
+			},
+		};
 	}
 
 	pi.registerCommand("web", {
@@ -862,8 +837,8 @@ export default function webExtension(pi: ExtensionAPI) {
 						ctx.ui.notify(`Warning: could not parse ${configPath()} (${freshParseError}); fix or delete the file.`, "warning");
 						return;
 					}
-					const selection = await ctx.ui.custom<KeyPanelSelection | null>((_tui, theme, keybindings, done) =>
-						new WebKeyPanel(theme, keybindings, done, freshCfg, activeKeyPosition(freshCfg), panelState),
+					const selection = await ctx.ui.custom<KeyPanelSelection | null>((tui, theme, _keybindings, done) =>
+						createWebKeyPanel(tui, theme, done, freshCfg, activeKeyPosition(freshCfg), panelState),
 					);
 					if (!selection) return;
 					if (selection.type === "add") {
