@@ -186,8 +186,9 @@ searching.
   via `/model`-style selector or direct values; integer values with optional
   case-insensitive `k`/`m` suffix only.
 - `extensions/tps.ts` — per-turn generation-TPS summary line (model
-  streaming time only, excluding tool execution; falls back to wall-clock
-  rate when no streaming spans were measured).
+  streaming time only, excluding tool execution; per-message decode window,
+  falling back to the request window — marked `(req)` — when reasoning
+  streamed out of view or tokens arrive in one burst, mirroring OpenCode).
 - `extensions/web.ts` — TinyFish-backed `websearch` and `webfetch` tools
   (`GET https://api.search.tinyfish.ai`, `POST https://api.fetch.tinyfish.ai`,
   `X-API-Key` header) behind the `/web` command's master switch and the API
