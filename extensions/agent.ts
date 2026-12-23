@@ -532,13 +532,27 @@ export default function agentExtension(pi: ExtensionAPI) {
 		},
 	});
 
-	// Inject preset instructions into system prompt
+	// Inject active tools' promptGuidelines, then preset instructions. Pi only
+	// builds the guidelines section for its default prompt, which our one-line
+	// SYSTEM.md replaces, so collect them from the tool registry here.
 	pi.on("before_agent_start", async (event) => {
-		if (activePreset?.instructions) {
-			return {
-				systemPrompt: `${event.systemPrompt}\n\n${activePreset.instructions}`,
-			};
+		const active = new Set(pi.getActiveTools());
+		const seen = new Set<string>();
+		const guidelineLines: string[] = [];
+		for (const tool of pi.getAllTools()) {
+			if (!active.has(tool.name) || tool.exposure === "hidden") continue;
+			for (const guideline of tool.promptGuidelines ?? []) {
+				const text = guideline.trim();
+				if (text && !seen.has(text)) {
+					seen.add(text);
+					guidelineLines.push(`- ${text}`);
+				}
+			}
 		}
+		const parts = [event.systemPrompt];
+		if (guidelineLines.length > 0) parts.push(`Tool guidelines:\n${guidelineLines.join("\n")}`);
+		if (activePreset?.instructions) parts.push(activePreset.instructions);
+		if (parts.length > 1) return { systemPrompt: parts.join("\n\n") };
 	});
 
 	// While executing a captured plan, inject the remaining steps before each user prompt

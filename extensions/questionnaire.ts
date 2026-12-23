@@ -87,6 +87,10 @@ export default function questionnaire(pi: ExtensionAPI) {
 		label: "Questionnaire",
 		description:
 			"Ask the user one or more questions. Use for clarifying requirements, getting preferences, or confirming decisions. For single questions, shows a simple option list. For multiple questions, shows a tab-based interface.",
+		promptGuidelines: [
+			"Ask clarifying questions with the questionnaire tool when requirements are ambiguous; do not assume. The questionnaire tool is interactive-only and unavailable in print/JSON mode.",
+			"Each questionnaire option MUST include both 'value' and 'label' (e.g. {'value':'approve','label':'Approve'}); never omit 'value'.",
+		],
 		parameters: QuestionnaireParams,
 
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
