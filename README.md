@@ -118,7 +118,7 @@ In-session:
    Remaining steps are injected each turn; each finished step is reported
    as `[DONE:n]` and the widget shows progress.
 4. When every step is done, tracking clears itself. After each turn,
-   `tps.ts` appends a `TPS x.x tok/s. out ..., in ...` line.
+   `display.ts` appends a `TPS x.x tok/s. out ..., in ...` line.
 
 ### CLI (non-interactive) use
 
@@ -185,10 +185,16 @@ searching.
   model's `contextWindow` in `~/.pi/agent/models.json` (outside this repo),
   via `/model`-style selector or direct values; integer values with optional
   case-insensitive `k`/`m` suffix only.
-- `extensions/tps.ts` — per-turn generation-TPS summary line (model
-  streaming time only, excluding tool execution; per-message decode window,
-  falling back to the request window — marked `(req)` — when reasoning
-  streamed out of view or tokens arrive in one burst, mirroring OpenCode).
+- `extensions/display.ts` — display layer: after each turn appends a durable
+  per-turn generation-TPS summary line (model streaming time only, excluding
+  tool execution; per-message decode window, falling back to the request
+  window — marked `(req)` — when reasoning streamed out of view or tokens
+  arrive in one burst, mirroring OpenCode), and registers compact collapsed
+  rendering for the built-in `read`/`write`/`edit`/`bash`/`grep`/`find`/`ls`
+  tools (one-line summaries with paths relative to cwd; `edit` backfills
+  `+A −B` from `details.diff`). Expanded (`Ctrl+O`) rendering delegates to
+  pi's built-in renderers unchanged; on pi versions without
+  `registerToolRenderer` the compact renderer is skipped.
 - `extensions/web.ts` — TinyFish-backed `websearch` and `webfetch` tools
   (`GET https://api.search.tinyfish.ai`, `POST https://api.fetch.tinyfish.ai`,
   `X-API-Key` header) behind the `/web` command's master switch and the API
