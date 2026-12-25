@@ -1,36 +1,32 @@
 /**
- * Display-layer extension: per-turn generation-TPS summary line plus compact
- * collapsed rendering for the built-in tools.
+ * Display-layer extension: per-turn generation-TPS summary line plus one-line
+ * collapsed rendering for every tool call.
  *
  * TPS: after each agent run, append a durable `tps` session entry with the
  * generation speed (model streaming time only, excluding tool execution) and
  * token counts. The entry is not sent to the LLM and is re-rendered when a
  * session is resumed.
  *
- * Compact rendering: the built-in renderers stay verbose even when collapsed
- * (Ctrl+O off): `write` prints the first lines of the content, `edit` prints
- * the full diff preview, `bash` prints the last output lines plus a timer
- * line, and `grep`/`find`/`ls` print up to 20 result lines. This extension
- * uses `pi.registerToolRenderer()` to replace only the collapsed presentation
- * of `read`, `write`, `edit`, `bash`, `grep`, `find`, and `ls` with a single
- * line each; the expanded presentation delegates to the built-in renderers
- * unchanged, so Ctrl+O still shows the full diff/output/highlighting.
- * Execution, schemas, and prompts are untouched.
+ * Compact rendering: with Ctrl+O off every collapsed tool's content occupies
+ * a single visible line. `display.ts` uses `pi.registerToolRenderer()` as a
+ * catch-all resolver:
+ * - official built-in tools (`read`, `write`, `edit`, `bash`, `powershell`,
+ *   `grep`, `find`, `ls`) get dedicated compact summaries;
+ * - extension, third-party, MCP, and not-yet-registered tools reuse the first
+ *   line of their own collapsed renderer when one exists, otherwise they get a
+ *   generic `name key=value ...` line;
+ * - result summaries and errors are stashed in the row's render state and
+ *   redrawn inline on the call line, while the result slot itself renders
+ *   empty. This keeps the whole tool row to one line, including errors and
+ *   final summaries.
  *
- * Collapsed formats (paths are shown relative to the session cwd and
- * truncated from the left; commands/errors truncated from the right):
- * - `read <path>[:start[-end]]`                       result: empty
- * - `write <path> · N lines`                           result: empty
- * - `edit <path> · K edits [+A −B]`                    result: empty
- * - `$ <command first line>`                           result: `Took Xs · N lines`
- * - `grep /<pattern>/ in <path>`                       result: `N matches`
- * - `find <pattern> in <path>`                         result: `N results`
- * - `ls <path>`                                        result: `N entries`
+ * Expanded (Ctrl+O) rendering delegates to the tool's original renderers
+ * unchanged, so full diffs, command output, search results, questionnaire
+ * answers, and error text remain available. Execution, schemas, and prompts
+ * are untouched.
  *
- * Errors always show their first line in the result instead of the summary.
- * For `edit`, the +A/−B counts come from the result's `details.diff` (exact),
- * stashed in the shared render state so the call line can be redrawn with
- * them once execution finishes.
+ * A `OneLineText` component truncates by terminal visible width, so narrow
+ * terminals cannot wrap a collapsed row into two lines.
  *
  * `registerToolRenderer` only exists on newer pi versions; on older ones the
  * compact renderer is skipped and TPS tracking still runs normally.
@@ -39,7 +35,7 @@
 import { basename, isAbsolute, relative, resolve, sep } from "node:path";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ToolRenderers } from "@earendil-works/pi-coding-agent";
-import { Container, Text } from "@earendil-works/pi-tui";
+import { Container, Text, truncateToWidth, type Component } from "@earendil-works/pi-tui";
 
 function isAssistantMessage(message: unknown): message is AssistantMessage {
 	if (!message || typeof message !== "object") return false;
@@ -99,6 +95,10 @@ function messageKey(message: unknown): string {
 const MAX_PATH_CHARS = 40;
 const MAX_COMMAND_CHARS = 80;
 const MAX_ERROR_CHARS = 100;
+const MAX_GENERIC_ARGS_CHARS = 120;
+// Render a component at a practically unwrapped width to inspect its first
+// logical line (e.g. an extension's own renderCall output).
+const LOGICAL_RENDER_WIDTH = 100_000;
 
 type RenderCallFn = NonNullable<ToolRenderers["renderCall"]>;
 type RenderResultFn = NonNullable<ToolRenderers["renderResult"]>;
@@ -110,19 +110,76 @@ type ResultOptions = Parameters<RenderResultFn>[1];
 type ResultTheme = Parameters<RenderResultFn>[2];
 type ResultContext = Parameters<RenderResultFn>[3];
 
+/**
+ * A component that always renders at most one line. Used for collapsed tool
+ * rows so long content truncates by visible width instead of wrapping.
+ */
+class OneLineText implements Component {
+	private text: string;
+	private paddingX: number;
+	private bgFn?: (text: string) => string;
+
+	constructor(text = "", paddingX = 0, bgFn?: (text: string) => string) {
+		this.text = text;
+		this.paddingX = paddingX;
+		this.bgFn = bgFn;
+	}
+
+	setText(text: string): void {
+		this.text = text;
+	}
+
+	invalidate(): void {}
+
+	render(width: number): readonly string[] {
+		if (!this.text || this.text.trim() === "" || width <= 0) return [];
+		const normalized = this.text.replace(/\t/g, "   ").replace(/\r?\n/g, " ");
+		if (this.paddingX === 0 && !this.bgFn) {
+			return [truncateToWidth(normalized, width, "…")];
+		}
+		// self-rendered shells do their own horizontal padding/background.
+		const paddingX = Math.min(this.paddingX, Math.max(0, Math.floor((width - 1) / 2)));
+		const contentWidth = Math.max(1, width - paddingX * 2);
+		const line = truncateToWidth(normalized, contentWidth, "…", true);
+		const full = `${" ".repeat(paddingX)}${line}${" ".repeat(paddingX)}`;
+		return [this.bgFn ? this.bgFn(full) : full];
+	}
+}
+
+type SummaryTone = "muted" | "warning" | "raw";
+
+interface CompactSummary {
+	text: string;
+	tone: SummaryTone;
+	error?: boolean;
+}
+
+interface CompactState extends Partial<CompactSummary> {
+	partial?: boolean;
+}
+
+type RowStyle = {
+	renderCall: (args: CallArgs, theme: CallTheme, context: CallContext) => string;
+	renderResult: (result: ResultArg, theme: ResultTheme, context: ResultContext) => CompactSummary | undefined;
+};
+
 // --- shared helpers --------------------------------------------------------
 
 function str(value: unknown): string | null {
 	return typeof value === "string" ? value : null;
 }
 
-function titleLine(theme: CallTheme | ResultTheme, name: string, suffix: string): Text {
+function titleLine(theme: CallTheme | ResultTheme, name: string, suffix: string): string {
 	const title = theme.fg("toolTitle", theme.bold(name));
-	return new Text(suffix ? `${title} ${theme.fg("muted", suffix)}` : title, 0, 0);
+	return suffix ? `${title} ${theme.fg("muted", suffix)}` : title;
 }
 
 function truncateTail(text: string, max: number): string {
 	return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+}
+
+function flattenWhitespace(text: string): string {
+	return text.replace(/\s+/g, " ").trim();
 }
 
 /** Path relative to the session cwd, left-truncated (file name kept) when long. */
@@ -159,12 +216,12 @@ function firstContentLine(text: string): string {
 	return "";
 }
 
-function errorLine(result: ResultArg, theme: ResultTheme, fallback = "Error"): Text {
-	return new Text(theme.fg("warning", firstContentLine(resultText(result)) || fallback), 0, 0);
+function errorSummary(text: string): CompactSummary {
+	return { text, tone: "warning", error: true };
 }
 
-function emptyText(): Text {
-	return new Text("", 0, 0);
+function emptyComponent(): Component {
+	return new OneLineText("");
 }
 
 function formatDuration(ms: number): string {
@@ -190,6 +247,52 @@ function isTruncated(details: Record<string, unknown>): boolean {
 	);
 }
 
+function firstRenderedLine(component: Component): string {
+	try {
+		for (const line of component.render(LOGICAL_RENDER_WIDTH)) {
+			if (line.trim() !== "") return line.replace(/\r?\n/g, " ").trimEnd();
+		}
+	} catch {
+		// fall through to the generic renderer
+	}
+	return "";
+}
+
+/** Give a delegated original renderer a fresh component slot so it cannot
+ * mistake our OneLineText for its own cached component type. */
+function freshRenderContext<T extends { lastComponent?: Component }>(context: T): T {
+	return { ...context, lastComponent: undefined };
+}
+
+function compactStateEquals(a: CompactState | undefined, b: CompactState | undefined): boolean {
+	if (a === b) return true;
+	if (!a || !b) return false;
+	return a.partial === b.partial && a.text === b.text && a.tone === b.tone && a.error === b.error;
+}
+
+function setCompactState(context: CallContext | ResultContext, next: CompactState | undefined): void {
+	const prev = context.state?.displayCompact as CompactState | undefined;
+	if (compactStateEquals(prev, next)) return;
+	if (!context.state) context.state = {};
+	if (next === undefined) delete context.state.displayCompact;
+	else context.state.displayCompact = next;
+	context.invalidate();
+}
+
+function appendCompactState(line: string, state: CompactState | undefined, theme: CallTheme): string {
+	if (!state) return line;
+	if (state.partial) return `${line} ${theme.fg("dim", "· …")}`;
+	if (!state.text) return line;
+	const separator = theme.fg("dim", "·");
+	if (state.tone === "muted") return `${line} ${separator} ${theme.fg("muted", state.text)}`;
+	if (state.tone === "warning") {
+		const body = state.error ? `✗ ${state.text}` : state.text;
+		return `${line} ${separator} ${theme.fg("warning", body)}`;
+	}
+	const prefix = state.error ? `${theme.fg("warning", "✗")} ` : "";
+	return `${line} ${separator} ${prefix}${state.text}`;
+}
+
 // --- per-tool collapsed styles ----------------------------------------------
 
 function readRange(args: CallArgs): string {
@@ -204,133 +307,256 @@ function readRange(args: CallArgs): string {
 	return limit === undefined ? `:${start}` : `:${start}-${start + limit - 1}`;
 }
 
-type StylePair = {
-	renderCall: (args: CallArgs, theme: CallTheme, context: CallContext) => Text;
-	renderResult: (result: ResultArg, options: ResultOptions, theme: ResultTheme, context: ResultContext) => Text;
-};
-
-const STYLES: Record<string, StylePair> = {
-	read: {
-		renderCall(args, theme, context) {
-			const path = displayPath(args?.path ?? args?.file_path, context.cwd);
-			return titleLine(theme, "read", `${path}${readRange(args)}`);
-		},
-		renderResult(result, _options, theme, context) {
-			if (context.isError) return errorLine(result, theme);
-			const unsupported = detailsOf(result).imageUnsupportedByModel;
-			if (typeof unsupported === "string") {
-				return new Text(theme.fg("warning", `[${unsupported} does not support images; it saw a placeholder instead]`), 0, 0);
-			}
-			return emptyText();
-		},
-	},
-
-	write: {
-		renderCall(args: CallArgs, theme: CallTheme, context: CallContext) {
-			const path = displayPath(args?.path ?? args?.file_path, context.cwd);
-			const content = str(args?.content);
-			const suffix = content === null ? path : `${path} · ${plural(countLines(content), "line", "lines")}`;
-			return titleLine(theme, "write", suffix);
-		},
-		renderResult(result, _options, theme, context) {
-			return context.isError ? errorLine(result, theme) : emptyText();
-		},
-	},
-
-	edit: {
-		renderCall(args: CallArgs, theme: CallTheme, context: CallContext) {
-			const path = displayPath(args?.path ?? args?.file_path, context.cwd);
-			const edits = Array.isArray(args?.edits) ? args.edits.length : 0;
-			const counts = context.state?.compactEdit as { added: number; removed: number } | undefined;
-			const diff = counts ? ` +${counts.added} −${counts.removed}` : "";
-			return titleLine(theme, "edit", `${path} · ${plural(edits, "edit", "edits")}${diff}`);
-		},
-		renderResult(result, options, theme, context) {
-			if (options.isPartial) return emptyText();
-			if (context.isError) return errorLine(result, theme);
-			const diff = str(detailsOf(result).diff);
-			if (diff) {
-				let added = 0;
-				let removed = 0;
-				for (const line of diff.split("\n")) {
-					if (line.startsWith("+") && !line.startsWith("+++")) added++;
-					else if (line.startsWith("-") && !line.startsWith("---")) removed++;
-				}
-				const prev = context.state?.compactEdit as { added: number; removed: number } | undefined;
-				if (!prev || prev.added !== added || prev.removed !== removed) {
-					(context.state ??= {}).compactEdit = { added, removed };
-					context.invalidate();
-				}
-			}
-			return emptyText();
-		},
-	},
-
-	bash: {
-		renderCall(args: CallArgs, theme: CallTheme, context: CallContext) {
+function shellStyle(prompt: string): RowStyle {
+	return {
+		renderCall(args, theme) {
 			const command = str(args?.command) ?? "";
 			const firstLine = command.split("\n").find((l) => l.trim())?.trim() ?? "...";
 			const timeout = typeof args?.timeout === "number" ? ` (timeout ${args.timeout}s)` : "";
-			return titleLine(theme, "$", `${truncateTail(firstLine, MAX_COMMAND_CHARS)}${timeout}`);
+			return titleLine(theme, prompt, `${truncateTail(firstLine, MAX_COMMAND_CHARS)}${timeout}`);
 		},
-		renderResult(result, options, theme, context) {
-			if (options.isPartial) return emptyText();
-			if (context.isError) return errorLine(result, theme, "Command failed");
+		renderResult(result, theme, context) {
+			if (context.isError) return errorSummary(firstContentLine(resultText(result)) || "Command failed");
 			const parts: string[] = [];
 			if (context.durationMs !== undefined) parts.push(`Took ${formatDuration(context.durationMs)}`);
 			const lines = countLines(resultText(result).trim());
 			if (lines > 0) parts.push(plural(lines, "line", "lines"));
 			if (isTruncated(detailsOf(result))) parts.push("truncated");
-			return parts.length > 0 ? new Text(theme.fg("muted", parts.join(" · ")), 0, 0) : emptyText();
+			return parts.length > 0 ? { text: parts.join(" · "), tone: "muted" } : undefined;
+		},
+	};
+}
+
+const STYLES: Record<string, RowStyle> = {
+	read: {
+		renderCall(args, theme, context) {
+			const path = displayPath(args?.path ?? args?.file_path, context.cwd);
+			return titleLine(theme, "read", `${path}${readRange(args)}`);
+		},
+		renderResult(result, _theme, context) {
+			if (context.isError) return errorSummary(firstContentLine(resultText(result)) || "Error");
+			const unsupported = detailsOf(result).imageUnsupportedByModel;
+			if (typeof unsupported === "string") {
+				return {
+					text: `[${unsupported} does not support images; it saw a placeholder instead]`,
+					tone: "warning",
+				};
+			}
+			return undefined;
 		},
 	},
 
+	write: {
+		renderCall(args, theme, context) {
+			const path = displayPath(args?.path ?? args?.file_path, context.cwd);
+			const content = str(args?.content);
+			const suffix = content === null ? path : `${path} · ${plural(countLines(content), "line", "lines")}`;
+			return titleLine(theme, "write", suffix);
+		},
+		renderResult(result, _theme, context) {
+			return context.isError ? errorSummary(firstContentLine(resultText(result)) || "Error") : undefined;
+		},
+	},
+
+	edit: {
+		renderCall(args, theme, context) {
+			const path = displayPath(args?.path ?? args?.file_path, context.cwd);
+			const edits = Array.isArray(args?.edits) ? args.edits.length : 0;
+			return titleLine(theme, "edit", `${path} · ${plural(edits, "edit", "edits")}`);
+		},
+		renderResult(result, _theme, context) {
+			if (context.isError) return errorSummary(firstContentLine(resultText(result)) || "Error");
+			const diff = str(detailsOf(result).diff);
+			if (!diff) return undefined;
+			let added = 0;
+			let removed = 0;
+			for (const line of diff.split("\n")) {
+				if (line.startsWith("+") && !line.startsWith("+++")) added++;
+				else if (line.startsWith("-") && !line.startsWith("---")) removed++;
+			}
+			return { text: `+${added} −${removed}`, tone: "muted" };
+		},
+	},
+
+	bash: shellStyle("$"),
+	powershell: shellStyle("ps>"),
+
 	grep: {
-		renderCall(args: CallArgs, theme: CallTheme, context: CallContext) {
+		renderCall(args, theme, context) {
 			const pattern = str(args?.pattern) ?? "";
 			const path = args?.path ? displayPath(args.path, context.cwd) : ".";
 			const glob = str(args?.glob);
 			return titleLine(theme, "grep", `/${pattern}/ in ${path}${glob ? ` (${glob})` : ""}`);
 		},
-		renderResult(result, options, theme, context) {
-			if (options.isPartial) return emptyText();
-			if (context.isError) return errorLine(result, theme);
+		renderResult(result, _theme, context) {
+			if (context.isError) return errorSummary(firstContentLine(resultText(result)) || "Error");
 			const n = countLines(resultText(result).trim());
 			const suffix = isTruncated(detailsOf(result)) ? " · truncated" : "";
-			return new Text(theme.fg("muted", `${plural(n, "match", "matches")}${suffix}`), 0, 0);
+			return { text: `${plural(n, "match", "matches")}${suffix}`, tone: "muted" };
 		},
 	},
 
 	find: {
-		renderCall(args: CallArgs, theme: CallTheme, context: CallContext) {
+		renderCall(args, theme, context) {
 			const pattern = str(args?.pattern) ?? "";
 			const path = args?.path ? displayPath(args.path, context.cwd) : ".";
 			return titleLine(theme, "find", `${pattern} in ${path}`);
 		},
-		renderResult(result, options, theme, context) {
-			if (options.isPartial) return emptyText();
-			if (context.isError) return errorLine(result, theme);
+		renderResult(result, _theme, context) {
+			if (context.isError) return errorSummary(firstContentLine(resultText(result)) || "Error");
 			const n = countLines(resultText(result).trim());
 			const suffix = isTruncated(detailsOf(result)) ? " · truncated" : "";
-			return new Text(theme.fg("muted", `${plural(n, "result", "results")}${suffix}`), 0, 0);
+			return { text: `${plural(n, "result", "results")}${suffix}`, tone: "muted" };
 		},
 	},
 
 	ls: {
-		renderCall(args: CallArgs, theme: CallTheme, context: CallContext) {
+		renderCall(args, theme, context) {
 			const path = displayPath(args?.path ?? ".", context.cwd);
 			const limit = typeof args?.limit === "number" ? ` (limit ${args.limit})` : "";
 			return titleLine(theme, "ls", `${path}${limit}`);
 		},
-		renderResult(result, options, theme, context) {
-			if (options.isPartial) return emptyText();
-			if (context.isError) return errorLine(result, theme);
+		renderResult(result, _theme, context) {
+			if (context.isError) return errorSummary(firstContentLine(resultText(result)) || "Error");
 			const n = countLines(resultText(result).trim());
 			const suffix = isTruncated(detailsOf(result)) ? " · truncated" : "";
-			return new Text(theme.fg("muted", `${plural(n, "entry", "entries")}${suffix}`), 0, 0);
+			return { text: `${plural(n, "entry", "entries")}${suffix}`, tone: "muted" };
 		},
 	},
 };
+
+// --- generic fallback for extension / third-party / unknown tools ----------
+
+function genericArgValue(key: string, value: unknown, cwd: string): string {
+	if ((key === "path" || key === "file_path") && typeof value === "string") return displayPath(value, cwd);
+	if (typeof value === "string") return value;
+	if (typeof value === "number" || typeof value === "boolean") return String(value);
+	try {
+		return JSON.stringify(value) ?? "";
+	} catch {
+		return String(value);
+	}
+}
+
+function genericArgsSuffix(args: CallArgs, cwd: string): string {
+	if (args === null || args === undefined) return "";
+	if (typeof args === "object" && !Array.isArray(args)) {
+		const parts: string[] = [];
+		for (const [key, value] of Object.entries(args as Record<string, unknown>)) {
+			if (value === undefined || value === null || value === "") continue;
+			const text = flattenWhitespace(genericArgValue(key, value, cwd));
+			if (text) parts.push(`${key}=${truncateTail(text, 50)}`);
+		}
+		return truncateTail(parts.join(" "), MAX_GENERIC_ARGS_CHARS);
+	}
+	const text = flattenWhitespace(genericArgValue("args", args, cwd));
+	return text ? truncateTail(text, MAX_GENERIC_ARGS_CHARS) : "";
+}
+
+function genericCallLine(toolName: string, args: CallArgs, theme: CallTheme, context: CallContext): string {
+	const suffix = genericArgsSuffix(args, context.cwd);
+	return titleLine(theme, toolName, suffix);
+}
+
+function expandedGenericCall(toolName: string, args: CallArgs, theme: CallTheme): Component {
+	const header = theme.fg("toolTitle", theme.bold(toolName));
+	if (args === null || args === undefined) return new Text(header, 0, 0);
+	const entries =
+		typeof args === "object" && !Array.isArray(args)
+			? Object.entries(args as Record<string, unknown>)
+			: [["args", args] as [string, unknown]];
+	if (entries.length === 0) return new Text(header, 0, 0);
+	const lines = entries.map(([key, value]) => {
+		const raw = typeof value === "string" ? value : (JSON.stringify(value, null, 2) ?? String(value));
+		const text = raw.replace(/\t/g, "   ").replace(/\r/g, "");
+		return `  ${key}: ${text.split("\n").join("\n    ")}`;
+	});
+	return new Text(`${header}\n${theme.fg("muted", lines.join("\n"))}`, 0, 0);
+}
+
+function expandedGenericResult(result: ResultArg, theme: ResultTheme, context: ResultContext): Component {
+	const output = resultText(result);
+	if (!output) return emptyComponent();
+	return new Text(theme.fg(context.isError ? "warning" : "toolOutput", output), 0, 0);
+}
+
+function selfShellBg(
+	theme: CallTheme | ResultTheme,
+	context: { isPartial?: boolean; isError?: boolean },
+): (text: string) => string {
+	const token = context.isPartial ? "toolPendingBg" : context.isError ? "toolErrorBg" : "toolSuccessBg";
+	return (text) => theme.bg(token, text);
+}
+
+function collapsedCallComponent(
+	toolName: string,
+	style: RowStyle | undefined,
+	builtin: ToolRenderers | undefined,
+	args: CallArgs,
+	theme: CallTheme,
+	context: CallContext,
+): Component {
+	let line = "";
+	if (style) {
+		line = style.renderCall(args, theme, context);
+	} else if (builtin?.renderCall) {
+		try {
+			line = firstRenderedLine(builtin.renderCall(args, theme, freshRenderContext(context)));
+		} catch {
+			line = "";
+		}
+	}
+	if (!line) line = genericCallLine(toolName, args, theme, context);
+	const state = context.state?.displayCompact as CompactState | undefined;
+	line = appendCompactState(line, state, theme);
+	const selfShell = builtin?.renderShell === "self";
+	const paddingX = selfShell ? (context.outputPad ?? 0) : 0;
+	const bgFn = selfShell ? selfShellBg(theme, context) : undefined;
+	return new OneLineText(line, paddingX, bgFn);
+}
+
+function collapsedResultComponent(
+	style: RowStyle | undefined,
+	builtin: ToolRenderers | undefined,
+	result: ResultArg,
+	options: ResultOptions,
+	theme: ResultTheme,
+	context: ResultContext,
+): Component {
+	let nextState: CompactState | undefined;
+	if (options.isPartial) {
+		nextState = { partial: true };
+	} else {
+		let summary: CompactSummary | undefined;
+		if (style) {
+			summary = style.renderResult(result, theme, context);
+		} else if (builtin?.renderResult) {
+			let line = "";
+			try {
+				line = firstRenderedLine(
+					builtin.renderResult(
+						result,
+						{ expanded: false, isPartial: false },
+						theme,
+						freshRenderContext(context),
+					),
+				);
+			} catch {
+				line = "";
+			}
+			if (line) summary = { text: line, tone: "raw", error: context.isError };
+			else if (context.isError) summary = errorSummary(firstContentLine(resultText(result)) || "Error");
+		} else if (context.isError) {
+			summary = errorSummary(firstContentLine(resultText(result)) || "Error");
+		} else {
+			const first = firstContentLine(resultText(result));
+			if (first) summary = { text: first, tone: "muted" };
+		}
+		nextState = summary;
+	}
+	setCompactState(context, nextState);
+	return emptyComponent();
+}
 
 export default function displayExtension(pi: ExtensionAPI) {
 	// Durable per-turn TPS line: stored as a custom session entry (not sent
@@ -526,16 +752,26 @@ function registerCompactToolRenderers(pi: ExtensionAPI): void {
 	pi.registerToolRenderer((toolName, next) => {
 		const builtin = next();
 		const style = STYLES[toolName];
-		if (!style) return builtin;
-		if (!builtin) return style;
 		return {
-			...builtin,
-			renderCall: (args, theme, context) =>
-				context.expanded && builtin.renderCall ? builtin.renderCall(args, theme, context) : style.renderCall(args, theme, context),
-			renderResult: (result, options, theme, context) =>
-				options.expanded && builtin.renderResult
-					? builtin.renderResult(result, options, theme, context)
-					: style.renderResult(result, options, theme, context),
+			...(builtin ?? {}),
+			renderCall(args, theme, context) {
+				if (context.expanded) {
+					if (builtin?.renderCall) {
+						return builtin.renderCall(args, theme, freshRenderContext(context));
+					}
+					return expandedGenericCall(toolName, args, theme);
+				}
+				return collapsedCallComponent(toolName, style, builtin, args, theme, context);
+			},
+			renderResult(result, options, theme, context) {
+				if (options.expanded) {
+					if (builtin?.renderResult) {
+						return builtin.renderResult(result, options, theme, freshRenderContext(context));
+					}
+					return expandedGenericResult(result, theme, context);
+				}
+				return collapsedResultComponent(style, builtin, result, options, theme, context);
+			},
 		};
 	});
 }

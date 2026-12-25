@@ -38,7 +38,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "n
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext, Theme, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import { Container, SelectList, Spacer, Text, type SelectItem, type TUI } from "@earendil-works/pi-tui";
+import { Container, SelectList, Spacer, Text, TruncatedText, type Component, type SelectItem, type TUI } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 
 const TOOL_NAMES = ["websearch", "webfetch"] as const;
@@ -157,20 +157,82 @@ function errorResult(message: string) {
 
 type ToolRenderResultFn = NonNullable<ToolDefinition["renderResult"]>;
 type ToolRenderFn = NonNullable<ToolDefinition["renderCall"]>;
+type ToolRenderContext = Parameters<ToolRenderResultFn>[3];
 
-function toolRenderCall(name: string, mutedText: string, theme: Parameters<ToolRenderFn>[1]): Text {
-	const title = theme.fg("toolTitle", theme.bold(name));
-	return new Text(mutedText ? title + theme.fg("muted", mutedText) : title, 0, 0);
+type CollapsedSummary = { text: string; tone: "muted" | "warning" };
+
+interface WebRenderState {
+	collapsedSummary?: CollapsedSummary;
 }
 
-function toolRenderResult(result: Parameters<ToolRenderResultFn>[0], options: Parameters<ToolRenderResultFn>[1], theme: Parameters<ToolRenderResultFn>[2]): Text {
-	const details = result.details as { error?: string } | undefined;
+function oneLineText(text: string): Component {
+	return text ? new TruncatedText(text, 0, 0) : new Text("", 0, 0);
+}
+
+function firstLine(text: string): string {
+	return text.split("\n").map((line) => line.trim()).find(Boolean) ?? "";
+}
+
+function setCollapsedSummary(context: ToolRenderContext, summary: CollapsedSummary | undefined): void {
+	const state = context.state as WebRenderState | undefined;
+	const prev = state?.collapsedSummary;
+	if (prev?.text === summary?.text && prev?.tone === summary?.tone) return;
+	const target = (context.state ??= {}) as WebRenderState;
+	if (summary) target.collapsedSummary = summary;
+	else delete target.collapsedSummary;
+	context.invalidate();
+}
+
+function toolRenderCall(
+	name: string,
+	mutedText: string,
+	theme: Parameters<ToolRenderFn>[1],
+	context?: Parameters<ToolRenderFn>[2],
+): Component {
+	const title = theme.fg("toolTitle", theme.bold(name));
+	let text = mutedText ? title + theme.fg("muted", mutedText) : title;
+	const summary = context?.expanded
+		? undefined
+		: (context?.state as WebRenderState | undefined)?.collapsedSummary;
+	if (summary) {
+		text += ` ${theme.fg("dim", "·")} ${theme.fg(summary.tone, summary.text)}`;
+	}
+	return oneLineText(text);
+}
+
+function toolRenderResult(
+	result: Parameters<ToolRenderResultFn>[0],
+	options: Parameters<ToolRenderResultFn>[1],
+	theme: Parameters<ToolRenderResultFn>[2],
+	context: ToolRenderContext,
+): Component {
+	const details = result.details as { error?: string; totalResults?: number; results?: unknown[]; totalChars?: number; truncated?: boolean } | undefined;
 	const text = result.content[0];
 	const body = text?.type === "text" ? text.text : "";
-	if (details && "error" in details) return new Text(theme.fg("warning", body), 0, 0);
-	// Collapsed success shows nothing beyond the renderCall line; Ctrl+O expands.
-	if (!options.expanded) return new Text("", 0, 0);
-	return new Text(body, 0, 0);
+	if (options.expanded) {
+		if (details && "error" in details) return new Text(theme.fg("warning", body), 0, 0);
+		return new Text(body, 0, 0);
+	}
+	if (options.isPartial || context.isError) {
+		setCollapsedSummary(context, undefined);
+		return new Text("", 0, 0);
+	}
+	let summary: CollapsedSummary | undefined;
+	if (details && "error" in details) {
+		const line = firstLine(body || details.error || "");
+		summary = { text: line || "Error", tone: "warning" };
+	} else if (details && typeof details.totalResults === "number" && Array.isArray(details.results)) {
+		const n = details.results.length;
+		summary = { text: `${n} result${n === 1 ? "" : "s"}`, tone: "muted" };
+	} else if (details && typeof details.totalChars === "number") {
+		const suffix = details.truncated ? " · truncated" : "";
+		summary = { text: `${details.totalChars} chars${suffix}`, tone: "muted" };
+	} else {
+		const line = firstLine(body);
+		if (line) summary = { text: line, tone: "muted" };
+	}
+	setCollapsedSummary(context, summary);
+	return new Text("", 0, 0);
 }
 
 function httpErrorHint(status: number): string {
@@ -442,12 +504,12 @@ export default function webExtension(pi: ExtensionAPI) {
 			};
 		},
 
-		renderCall(args, theme) {
+		renderCall(args, theme, context) {
 			const query = typeof args.query === "string" ? args.query : "";
-			return toolRenderCall("websearch ", query, theme);
+			return toolRenderCall("websearch ", query, theme, context);
 		},
 
-		renderResult: (result, options, theme) => toolRenderResult(result, options, theme),
+		renderResult: (result, options, theme, context) => toolRenderResult(result, options, theme, context),
 	});
 
 	// --- webfetch --------------------------------------------------------
@@ -556,12 +618,12 @@ export default function webExtension(pi: ExtensionAPI) {
 			};
 		},
 
-		renderCall(args, theme) {
+		renderCall(args, theme, context) {
 			const url = typeof args.url === "string" ? args.url : "";
-			return toolRenderCall("webfetch ", url, theme);
+			return toolRenderCall("webfetch ", url, theme, context);
 		},
 
-		renderResult: (result, options, theme) => toolRenderResult(result, options, theme),
+		renderResult: (result, options, theme, context) => toolRenderResult(result, options, theme, context),
 	});
 
 	// --- /web command ------------------------------------------------------

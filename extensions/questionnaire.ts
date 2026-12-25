@@ -12,8 +12,10 @@ import {
 	Key,
 	matchesKey,
 	Text,
+	TruncatedText,
 	visibleWidth,
 	wrapTextWithAnsi,
+	type Component,
 } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 
@@ -79,6 +81,32 @@ function errorResult(
 		content: [{ type: "text", text: message }],
 		details: { questions, answers: [], cancelled: true },
 	};
+}
+
+type CollapsedSummary = { text: string; tone: "success" | "muted" | "warning" };
+
+interface QuestionnaireRenderState {
+	collapsedSummary?: CollapsedSummary;
+}
+
+function oneLineText(text: string): Component {
+	return text ? new TruncatedText(text, 0, 0) : new Text("", 0, 0);
+}
+
+function firstLine(text: string): string {
+	return text.split("\n").map((line) => line.trim()).find(Boolean) ?? "";
+}
+
+function setCollapsedSummary(
+	context: { state?: QuestionnaireRenderState; invalidate: () => void },
+	summary: CollapsedSummary | undefined,
+): void {
+	const prev = context.state?.collapsedSummary;
+	if (prev?.text === summary?.text && prev?.tone === summary?.tone) return;
+	if (!context.state) context.state = {};
+	if (summary) context.state.collapsedSummary = summary;
+	else delete context.state.collapsedSummary;
+	context.invalidate();
 }
 
 export default function questionnaire(pi: ExtensionAPI) {
@@ -418,7 +446,7 @@ export default function questionnaire(pi: ExtensionAPI) {
 			};
 		},
 
-		renderCall(args, theme, _context) {
+		renderCall(args, theme, context) {
 			const qs = (args.questions as Question[]) || [];
 			const count = qs.length;
 			const labels = qs.map((q) => q.label || q.id).join(", ");
@@ -427,26 +455,54 @@ export default function questionnaire(pi: ExtensionAPI) {
 			if (labels) {
 				text += theme.fg("dim", ` (${labels})`);
 			}
-			return new Text(text, 0, 0);
+			const summary = context.expanded
+				? undefined
+				: (context.state as QuestionnaireRenderState | undefined)?.collapsedSummary;
+			if (summary) {
+				text += ` ${theme.fg("dim", "·")} ${theme.fg(summary.tone, summary.text)}`;
+			}
+			return oneLineText(text);
 		},
 
-		renderResult(result, _options, theme, _context) {
+		renderResult(result, options, theme, context) {
 			const details = result.details as QuestionnaireResult | undefined;
-			if (!details) {
-				const text = result.content[0];
-				return new Text(text?.type === "text" ? text.text : "", 0, 0);
-			}
-			if (details.cancelled) {
-				return new Text(theme.fg("warning", "Cancelled"), 0, 0);
-			}
-			const lines = details.answers.map((a) => {
-				if (a.wasCustom) {
-					return `${theme.fg("success", "✓ ")}${theme.fg("accent", a.id)}: ${theme.fg("muted", "(wrote) ")}${a.label}`;
+			const contentText = result.content[0]?.type === "text" ? result.content[0].text : "";
+			if (options.expanded) {
+				if (!details) {
+					return new Text(contentText, 0, 0);
 				}
-				const display = a.index ? `${a.index}. ${a.label}` : a.label;
-				return `${theme.fg("success", "✓ ")}${theme.fg("accent", a.id)}: ${display}`;
-			});
-			return new Text(lines.join("\n"), 0, 0);
+				if (details.cancelled) {
+					const line = firstLine(contentText);
+					return new Text(theme.fg("warning", line.startsWith("Error") ? contentText : "Cancelled"), 0, 0);
+				}
+				const lines = details.answers.map((a) => {
+					if (a.wasCustom) {
+						return `${theme.fg("success", "✓ ")}${theme.fg("accent", a.id)}: ${theme.fg("muted", "(wrote) ")}${a.label}`;
+					}
+					const display = a.index ? `${a.index}. ${a.label}` : a.label;
+					return `${theme.fg("success", "✓ ")}${theme.fg("accent", a.id)}: ${display}`;
+				});
+				return new Text(lines.join("\n"), 0, 0);
+			}
+			if (options.isPartial || context.isError) {
+				setCollapsedSummary(context, undefined);
+				return new Text("", 0, 0);
+			}
+			let summary: CollapsedSummary | undefined;
+			if (!details) {
+				const line = firstLine(contentText);
+				if (line) summary = { text: line, tone: "muted" };
+			} else if (details.cancelled) {
+				const line = firstLine(contentText);
+				summary = { text: line.startsWith("Error") ? line : "Cancelled", tone: "warning" };
+			} else {
+				summary = {
+					text: `✓ ${details.answers.length} answer${details.answers.length !== 1 ? "s" : ""}`,
+					tone: "success",
+				};
+			}
+			setCollapsedSummary(context, summary);
+			return new Text("", 0, 0);
 		},
 	});
 }

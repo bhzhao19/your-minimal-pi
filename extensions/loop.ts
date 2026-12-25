@@ -37,7 +37,7 @@ import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import { Text } from "@earendil-works/pi-tui";
+import { Text, TruncatedText, type Component } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 
 const MAX_TASKS = 50;
@@ -537,19 +537,75 @@ export default function loopExtension(pi: ExtensionAPI) {
 
 	type RenderResultFn = NonNullable<ToolDefinition["renderResult"]>;
 	type RenderCallFn = NonNullable<ToolDefinition["renderCall"]>;
+	type RenderContext = Parameters<RenderResultFn>[3];
+	type CallContext = Parameters<RenderCallFn>[2];
 
-	function simpleRenderResult(result: Parameters<RenderResultFn>[0], options: Parameters<RenderResultFn>[1], theme: Parameters<RenderResultFn>[2], colorErrors = true): Text {
+	type CollapsedSummary = { text: string; tone: "muted" | "warning" };
+
+	interface LoopRenderState {
+		collapsedSummary?: CollapsedSummary;
+	}
+
+	function oneLineText(text: string): Component {
+		return text ? new TruncatedText(text, 0, 0) : new Text("", 0, 0);
+	}
+
+	function firstLine(text: string): string {
+		return text.split("\n").map((line) => line.trim()).find(Boolean) ?? "";
+	}
+
+	function setCollapsedSummary(context: RenderContext, summary: CollapsedSummary | undefined): void {
+		const state = context.state as LoopRenderState | undefined;
+		const prev = state?.collapsedSummary;
+		if (prev?.text === summary?.text && prev?.tone === summary?.tone) return;
+		const target = (context.state ??= {}) as LoopRenderState;
+		if (summary) target.collapsedSummary = summary;
+		else delete target.collapsedSummary;
+		context.invalidate();
+	}
+
+	function simpleRenderResult(
+		result: Parameters<RenderResultFn>[0],
+		options: Parameters<RenderResultFn>[1],
+		theme: Parameters<RenderResultFn>[2],
+		context: RenderContext,
+		colorErrors = true,
+	): Component {
 		const details = result.details as { error?: string } | undefined;
 		const text = result.content[0];
 		const body = text?.type === "text" ? text.text : "";
-		if (colorErrors && details?.error) return new Text(theme.fg("warning", body), 0, 0);
-		if (!options.expanded) return new Text("", 0, 0);
-		return new Text(body, 0, 0);
+		if (options.expanded) {
+			if (colorErrors && details?.error) return new Text(theme.fg("warning", body), 0, 0);
+			return new Text(body, 0, 0);
+		}
+		if (options.isPartial || context.isError) {
+			setCollapsedSummary(context, undefined);
+			return new Text("", 0, 0);
+		}
+		const line = firstLine(body || details?.error || "");
+		const isError = Boolean(details?.error);
+		const summary = line
+			? { text: line, tone: isError && colorErrors ? ("warning" as const) : ("muted" as const) }
+			: undefined;
+		setCollapsedSummary(context, summary);
+		return new Text("", 0, 0);
 	}
 
-	function toolCallRender(name: string, mutedText: string, theme: Parameters<RenderCallFn>[1]): Text {
+	function toolCallRender(
+		name: string,
+		mutedText: string,
+		theme: Parameters<RenderCallFn>[1],
+		context?: CallContext,
+	): Component {
 		const title = theme.fg("toolTitle", theme.bold(name));
-		return new Text(mutedText ? title + theme.fg("muted", mutedText) : title, 0, 0);
+		let text = mutedText ? title + theme.fg("muted", mutedText) : title;
+		const summary = context?.expanded
+			? undefined
+			: (context?.state as LoopRenderState | undefined)?.collapsedSummary;
+		if (summary) {
+			text += ` ${theme.fg("dim", "·")} ${theme.fg(summary.tone, summary.text)}`;
+		}
+		return oneLineText(text);
 	}
 
 	// --- CronCreate ---------------------------------------------------------
@@ -618,12 +674,12 @@ export default function loopExtension(pi: ExtensionAPI) {
 			return { content: [{ type: "text" as const, text }], details: { id: task.id, cron: task.cron, prompt, recurring, kind: task.kind, nextFireAt: task.nextFireAt } };
 		},
 
-		renderCall(args, theme) {
+		renderCall(args, theme, context) {
 			const cron = typeof args.cron === "string" ? args.cron : "";
 			const prompt = typeof args.prompt === "string" ? args.prompt : "";
-			return toolCallRender("CronCreate ", `${cron} · ${trunc(prompt, 60)}`, theme);
+			return toolCallRender("CronCreate ", `${cron} · ${trunc(prompt, 60)}`, theme, context);
 		},
-		renderResult: (result, options, theme) => simpleRenderResult(result, options, theme),
+		renderResult: (result, options, theme, context) => simpleRenderResult(result, options, theme, context),
 	});
 
 	function sortedTasks(): LoopTask[] {
@@ -671,9 +727,9 @@ export default function loopExtension(pi: ExtensionAPI) {
 			};
 		},
 
-		renderCall: (_args, theme) => toolCallRender("CronList", "", theme),
+		renderCall: (_args, theme, context) => toolCallRender("CronList", "", theme, context),
 		// CronList historically does not warning-color errors; keep that.
-		renderResult: (result, options, theme) => simpleRenderResult(result, options, theme, false),
+		renderResult: (result, options, theme, context) => simpleRenderResult(result, options, theme, context, false),
 	});
 
 	// --- CronDelete ---------------------------------------------------------
@@ -698,11 +754,11 @@ export default function loopExtension(pi: ExtensionAPI) {
 			return { content: [{ type: "text" as const, text }], details: { id: params.id, cancelled: true } };
 		},
 
-		renderCall(args, theme) {
+		renderCall(args, theme, context) {
 			const id = typeof args.id === "string" ? args.id : "";
-			return toolCallRender("CronDelete ", id, theme);
+			return toolCallRender("CronDelete ", id, theme, context);
 		},
-		renderResult: (result, options, theme) => simpleRenderResult(result, options, theme),
+		renderResult: (result, options, theme, context) => simpleRenderResult(result, options, theme, context),
 	});
 
 	// --- ScheduleWakeup -----------------------------------------------------
@@ -770,12 +826,12 @@ export default function loopExtension(pi: ExtensionAPI) {
 			};
 		},
 
-		renderCall(args, theme) {
+		renderCall(args, theme, context) {
 			const delay = typeof args.delaySeconds === "number" ? `${args.delaySeconds}s` : "";
 			const reason = typeof args.reason === "string" ? args.reason : "";
-			return toolCallRender("ScheduleWakeup ", `${delay} · ${trunc(reason, 60)}`, theme);
+			return toolCallRender("ScheduleWakeup ", `${delay} · ${trunc(reason, 60)}`, theme, context);
 		},
-		renderResult: (result, options, theme) => simpleRenderResult(result, options, theme),
+		renderResult: (result, options, theme, context) => simpleRenderResult(result, options, theme, context),
 	});
 
 	// --- /loop command ------------------------------------------------------

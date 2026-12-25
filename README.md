@@ -189,12 +189,20 @@ searching.
   per-turn generation-TPS summary line (model streaming time only, excluding
   tool execution; per-message decode window, falling back to the request
   window — marked `(req)` — when reasoning streamed out of view or tokens
-  arrive in one burst, mirroring OpenCode), and registers compact collapsed
-  rendering for the built-in `read`/`write`/`edit`/`bash`/`grep`/`find`/`ls`
-  tools (one-line summaries with paths relative to cwd; `edit` backfills
-  `+A −B` from `details.diff`). Expanded (`Ctrl+O`) rendering delegates to
-  pi's built-in renderers unchanged; on pi versions without
-  `registerToolRenderer` the compact renderer is skipped.
+  arrive in one burst, mirroring OpenCode), and registers a catch-all compact
+  collapsed renderer for every tool. Built-in
+  `read`/`write`/`edit`/`bash`/`powershell`/`grep`/`find`/`ls` calls get
+  dedicated one-line summaries (paths relative to cwd; `edit` backfills
+  `+A −B`, shells backfill duration/lines, searches backfill counts).
+  Extension, MCP, third-party, and not-yet-registered tools collapse to one
+  visible line too, reusing the first line of their own renderer when present
+  or a generic `name key=value ...` summary otherwise; result summaries and
+  errors are stashed in render state and redrawn inline on the call line.
+  `questionnaire`, `loop`, and `web` also keep their own collapsed results
+  one-line (with inline summaries/errors) when installed without display.
+  Expanded (`Ctrl+O`) rendering delegates to the tool's original renderers
+  unchanged; on pi versions without `registerToolRenderer` the compact
+  renderer is skipped.
 - `extensions/web.ts` — TinyFish-backed `websearch` and `webfetch` tools
   (`GET https://api.search.tinyfish.ai`, `POST https://api.fetch.tinyfish.ai`,
   `X-API-Key` header) behind the `/web` command's master switch and the API
