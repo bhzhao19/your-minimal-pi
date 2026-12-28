@@ -41,8 +41,8 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Api, AssistantMessage, Model, TextContent } from "@earendil-works/pi-ai";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { CONFIG_DIR_NAME, DynamicBorder, getAgentDir } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { CONFIG_DIR_NAME, DynamicBorder, getAgentDir, SessionManager } from "@earendil-works/pi-coding-agent";
 import { Container, Key, type SelectItem, SelectList, Text } from "@earendil-works/pi-tui";
 
 // Preset configuration
@@ -203,6 +203,9 @@ export default function agentExtension(pi: ExtensionAPI) {
 	let todoItems: TodoItem[] = [];
 	let executingPlan = false;
 	let todosWidgetHidden = false;
+	// A handoff newSession runs session_start BEFORE its setup() seeds the
+	// plan-todos entry, so the first before_agent_start re-reads plan state once.
+	let planLazyRestoreDone = false;
 
 	// Register --agent CLI flag
 	pi.registerFlag("agent", {
@@ -233,6 +236,79 @@ export default function agentExtension(pi: ExtensionAPI) {
 
 	function persistPlanState(): void {
 		pi.appendEntry("plan-todos", { todos: todoItems, executing: executingPlan, hidden: todosWidgetHidden });
+	}
+
+	/** Restore plan steps/execution state from the latest plan-todos entry (no-op if none). */
+	function restorePlanState(ctx: ExtensionContext): void {
+		const planEntry = ctx.sessionManager
+			.getEntries()
+			.filter((e: { type: string; customType?: string }) => e.type === "custom" && e.customType === "plan-todos")
+			.pop() as { data?: { todos?: TodoItem[]; executing?: boolean; hidden?: boolean } } | undefined;
+		if (planEntry?.data) {
+			todoItems = planEntry.data.todos ?? [];
+			executingPlan = planEntry.data.executing ?? false;
+			todosWidgetHidden = planEntry.data.hidden ?? false;
+		}
+		if (activePresetName === "coding" && todoItems.some((t) => !t.completed)) {
+			executingPlan = true;
+		} else {
+			executingPlan = false;
+		}
+	}
+
+	/** Ask how to execute the captured plan; Esc/cancel counts as "later". */
+	async function showExecutionChoice(ctx: ExtensionContext): Promise<"new" | "here" | "later"> {
+		const items: SelectItem[] = [
+			{ value: "new", label: "Execute in new session", description: "fresh context, plan carried over" },
+			{ value: "here", label: "Execute in this session", description: "switch to coding now" },
+			{ value: "later", label: "Decide later", description: "keep the plan widget; Shift+Tab executes manually" },
+		];
+		const result = await showSelectList(ctx, `Plan captured: ${todoItems.length} step(s) — how to execute?`, items);
+		return result === "new" || result === "here" ? result : "later";
+	}
+
+	/**
+	 * Execute the captured plan in a fresh session (only callable from a command
+	 * context). Seeds plan-todos into the new session via setup(), clears the
+	 * captured plan in the old session only after the new one actually opened
+	 * (withSession runs post-replacement; the original ctx is stale by then, so
+	 * the old file is reopened directly), then kicks off execution.
+	 */
+	async function executePlanInNewSession(ctx: ExtensionCommandContext): Promise<void> {
+		if (ctx.mode !== "tui") {
+			ctx.ui.notify("Executing a plan in a new session requires interactive mode.", "warning");
+			return;
+		}
+		if (todoItems.length === 0) {
+			ctx.ui.notify("No captured plan to execute. Create one in the plan agent first.", "warning");
+			return;
+		}
+		const todosSnapshot = todoItems.map((t) => ({ ...t }));
+		const oldSessionFile = ctx.sessionManager.getSessionFile();
+		const result = await ctx.newSession({
+			...(oldSessionFile ? { parentSession: oldSessionFile } : {}),
+			setup: async (sm) => {
+				sm.appendCustomEntry("plan-todos", { todos: todosSnapshot, executing: true, hidden: false });
+			},
+			withSession: async (newCtx) => {
+				if (oldSessionFile) {
+					try {
+						SessionManager.open(oldSessionFile).appendCustomEntry("plan-todos", {
+							todos: [],
+							executing: false,
+							hidden: false,
+						});
+					} catch {
+						newCtx.ui.notify(`Could not clear the captured plan in the previous session (${oldSessionFile}).`, "warning");
+					}
+				}
+				newCtx.ui.notify(`Executing captured plan (${todosSnapshot.length} step(s)) in a new session.`, "info");
+				await newCtx.sendUserMessage("Execute the captured plan in order, starting now.");
+			},
+		});
+		if (result.cancelled) {
+			ctx.ui.notify("New session cancelled; the captured plan stays in this session.", "warning");
+		}
 	}
 
 	/**
@@ -329,37 +405,14 @@ export default function agentExtension(pi: ExtensionAPI) {
 		return parts.join(" | ");
 	}
 
-	/**
-	 * Show preset selector UI using custom SelectList component.
-	 */
-	async function showPresetSelector(ctx: ExtensionContext): Promise<void> {
-		const presetNames = Object.keys(presets);
-
-		if (presetNames.length === 0) {
-			ctx.ui.notify(
-				`No agents defined. Add agents to ${join(getAgentDir(), "agents.json")} or ${join(ctx.cwd, CONFIG_DIR_NAME, "agents.json")}`,
-				"warning",
-			);
-			return;
-		}
-
-		// Build select items with descriptions
-		const items: SelectItem[] = presetNames.map((name) => {
-			const preset = presets[name];
-			const isActive = name === activePresetName;
-			return {
-				value: name,
-				label: isActive ? `${name} (active)` : name,
-				description: buildPresetDescription(preset),
-			};
-		});
-
-		const result = await ctx.ui.custom<string | null>((tui, theme, _kb, done) => {
+	/** Show a titled SelectList; resolves to the chosen value, or null on cancel/Esc. */
+	async function showSelectList(ctx: ExtensionContext, title: string, items: SelectItem[]): Promise<string | null> {
+		return ctx.ui.custom<string | null>((tui, theme, _kb, done) => {
 			const container = new Container();
 			container.addChild(new DynamicBorder((str) => theme.fg("accent", str)));
 
 			// Header
-			container.addChild(new Text(theme.fg("accent", theme.bold("Select Agent"))));
+			container.addChild(new Text(theme.fg("accent", theme.bold(title))));
 
 			// SelectList with themed styling
 			const selectList = new SelectList(items, Math.min(items.length, 10), {
@@ -395,6 +448,34 @@ export default function agentExtension(pi: ExtensionAPI) {
 				},
 			};
 		});
+	}
+
+	/**
+	 * Show preset selector UI using custom SelectList component.
+	 */
+	async function showPresetSelector(ctx: ExtensionContext): Promise<void> {
+		const presetNames = Object.keys(presets);
+
+		if (presetNames.length === 0) {
+			ctx.ui.notify(
+				`No agents defined. Add agents to ${join(getAgentDir(), "agents.json")} or ${join(ctx.cwd, CONFIG_DIR_NAME, "agents.json")}`,
+				"warning",
+			);
+			return;
+		}
+
+		// Build select items with descriptions
+		const items: SelectItem[] = presetNames.map((name) => {
+			const preset = presets[name];
+			const isActive = name === activePresetName;
+			return {
+				value: name,
+				label: isActive ? `${name} (active)` : name,
+				description: buildPresetDescription(preset),
+			};
+		});
+
+		const result = await showSelectList(ctx, "Select Agent", items);
 
 		if (!result) return;
 
@@ -532,10 +613,27 @@ export default function agentExtension(pi: ExtensionAPI) {
 		},
 	});
 
+	// Execute the captured plan in a fresh session (bridge for the post-plan
+	// choice; newSession is only available to command handlers).
+	pi.registerCommand("plan-execute-new", {
+		description: "Execute the captured plan in a new session",
+		handler: async (_args, ctx) => {
+			await executePlanInNewSession(ctx);
+		},
+	});
+
 	// Inject active tools' promptGuidelines, then preset instructions. Pi only
 	// builds the guidelines section for its default prompt, which our one-line
 	// SYSTEM.md replaces, so collect them from the tool registry here.
-	pi.on("before_agent_start", async (event) => {
+	pi.on("before_agent_start", async (event, ctx) => {
+		// session_start fired before a handoff newSession's setup() seeded the
+		// plan-todos entry; pick it up on the first turn of this session instance.
+		if (!planLazyRestoreDone) {
+			planLazyRestoreDone = true;
+			const hadTodos = todoItems.length > 0;
+			restorePlanState(ctx);
+			if (!hadTodos && todoItems.length > 0) updateStatus(ctx);
+		}
 		const active = new Set(pi.getActiveTools());
 		const seen = new Set<string>();
 		const guidelineLines: string[] = [];
@@ -617,10 +715,36 @@ export default function agentExtension(pi: ExtensionAPI) {
 		todosWidgetHidden = false;
 		persistPlanState();
 		updateStatus(ctx);
-		ctx.ui.notify(
-			`Plan captured: ${todoItems.length} step(s). Switch to the coding agent (Shift+Tab) to execute.`,
-			"info",
-		);
+
+		// Offer execution choices in TUI; other modes keep the manual flow
+		// (widget + Shift+Tab), which needs no interactive support.
+		if (ctx.mode !== "tui") {
+			ctx.ui.notify(
+				`Plan captured: ${todoItems.length} step(s). Switch to the coding agent (Shift+Tab) to execute.`,
+				"info",
+			);
+			return;
+		}
+
+		let choice: "new" | "here" | "later" = "later";
+		try {
+			choice = await showExecutionChoice(ctx);
+		} catch {
+			choice = "later";
+		}
+		if (choice === "new") {
+			// newSession is command-only; dispatch the bridge command as a prompt.
+			pi.sendUserMessage("/plan-execute-new", { expandPromptTemplates: true });
+		} else if (choice === "here") {
+			if (presets.coding) await applyPreset("coding", presets.coding, ctx);
+			updateStatus(ctx);
+			pi.sendUserMessage("Execute the plan above now, in order.");
+		} else {
+			ctx.ui.notify(
+				`Plan captured: ${todoItems.length} step(s). Switch to the coding agent (Shift+Tab) to execute.`,
+				"info",
+			);
+		}
 	});
 
 	// Initialize on session start
@@ -660,19 +784,7 @@ export default function agentExtension(pi: ExtensionAPI) {
 		}
 
 		// Restore captured plan steps and execution state
-		const planEntry = entries
-			.filter((e: { type: string; customType?: string }) => e.type === "custom" && e.customType === "plan-todos")
-			.pop() as { data?: { todos?: TodoItem[]; executing?: boolean; hidden?: boolean } } | undefined;
-		if (planEntry?.data) {
-			todoItems = planEntry.data.todos ?? [];
-			executingPlan = planEntry.data.executing ?? false;
-			todosWidgetHidden = planEntry.data.hidden ?? false;
-		}
-		if (activePresetName === "coding" && todoItems.some((t) => !t.completed)) {
-			executingPlan = true;
-		} else {
-			executingPlan = false;
-		}
+		restorePlanState(ctx);
 
 		// Default to the coding agent on fresh sessions without a flag or restored state
 		if (!activePresetName && !presetFlag && presets.coding) {
