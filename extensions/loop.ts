@@ -3,8 +3,10 @@
  *
  * Session-scoped scheduled tasks that re-run a prompt while pi stays open and idle,
  * mirroring Claude Code's scheduled tasks:
- * - `/loop [interval] [prompt]`: fixed interval, self-paced (model-chosen delay via
+ * - `/loop [--fresh] [interval] [prompt]`: fixed interval, self-paced (model-chosen delay via
  *   ScheduleWakeup), or the maintenance prompt (built-in or loop.md) when no prompt is given.
+ *   `--fresh` trims the LLM payload for every iteration back to its loop prompt via the
+ *   `context` hook (UI/session history is still kept, auto-compaction is suppressed).
  * - `CronCreate(cron, prompt, recurring)`, `CronList()`, `CronDelete(id)`: 5-field cron
  *   in local time, 8-char ids, max 50 tasks, 7-day expiry, one-shot tasks self-delete.
  * - `ScheduleWakeup(delaySeconds, reason, prompt, noop, stop)`: backs self-paced loops;
@@ -51,6 +53,12 @@ const READ_TOOLS = ["CronList", "CronDelete"] as const;
 const BUILTIN_MAINTENANCE_PROMPT = [
 	"Continue any unfinished work from the conversation.",
 	"Then tend to the current branch's pull request: address review comments, fix failing CI runs, and resolve merge conflicts.",
+	"If nothing is pending, run a small cleanup pass (e.g. look for a bug or a simplification). If everything is green and quiet, say so in one line.",
+].join(" ");
+
+// Fresh loops have no prior conversation, so drop the continuation clause.
+const BUILTIN_FRESH_MAINTENANCE_PROMPT = [
+	"Tend to the current branch's pull request: address review comments, fix failing CI runs, and resolve merge conflicts.",
 	"If nothing is pending, run a small cleanup pass (e.g. look for a bug or a simplification). If everything is green and quiet, say so in one line.",
 ].join(" ");
 
@@ -249,30 +257,35 @@ function intervalToSpec(totalSeconds: number): IntervalSpec {
 }
 
 type LoopInvocation =
-	| { mode: "fixed"; interval: IntervalSpec; prompt: string }
-	| { mode: "dynamic"; prompt: string }
-	| { mode: "maintenance-fixed"; interval: IntervalSpec }
-	| { mode: "maintenance-dynamic" };
+	| { mode: "fixed"; interval: IntervalSpec; prompt: string; fresh: boolean }
+	| { mode: "dynamic"; prompt: string; fresh: boolean }
+	| { mode: "maintenance-fixed"; interval: IntervalSpec; fresh: boolean }
+	| { mode: "maintenance-dynamic"; fresh: boolean };
 
 function parseLoopArgs(raw: string): LoopInvocation {
-	const input = raw.trim();
-	if (!input) return { mode: "maintenance-dynamic" };
+	let input = raw.trim();
+	let fresh = false;
+	if (/(^|\s)--fresh(?=\s|$)/.test(input)) {
+		fresh = true;
+		input = input.replace(/(^|\s)--fresh(?=\s|$)/g, " ").replace(/\s+/g, " ").trim();
+	}
+	if (!input) return { mode: "maintenance-dynamic", fresh };
 
 	const leading = /^(\d+)([smhd])(?:\s+([\s\S]+))?$/.exec(input);
 	if (leading) {
 		const interval = intervalToSpec(Number(leading[1]) * UNIT_SECONDS[leading[2]]);
 		const prompt = (leading[3] ?? "").trim();
-		return prompt ? { mode: "fixed", interval, prompt } : { mode: "maintenance-fixed", interval };
+		return prompt ? { mode: "fixed", interval, prompt, fresh } : { mode: "maintenance-fixed", interval, fresh };
 	}
 
 	const trailing = /^([\s\S]+?)\s+every\s+(\d+)\s*(seconds?|secs?|minutes?|mins?|hours?|hrs?|days?|[smhd])\s*$/i.exec(input);
 	if (trailing) {
 		const unit = trailing[3].toLowerCase();
 		const interval = intervalToSpec(Number(trailing[2]) * (UNIT_SECONDS[unit] ?? UNIT_SECONDS[unit[0]]));
-		return { mode: "fixed", interval, prompt: trailing[1].trim() };
+		return { mode: "fixed", interval, prompt: trailing[1].trim(), fresh };
 	}
 
-	return { mode: "dynamic", prompt: input };
+	return { mode: "dynamic", prompt: input, fresh };
 }
 
 // ---------------------------------------------------------------------------
@@ -296,6 +309,7 @@ interface LoopTask {
 	lastSlotAt?: number;
 	reason?: string;
 	noop?: boolean;
+	fresh?: boolean;
 }
 
 function newId(): string {
@@ -323,11 +337,42 @@ function trunc(text: string, max: number): string {
 	return oneLine.length > max ? `${oneLine.slice(0, max - 1)}…` : oneLine;
 }
 
+function messageText(content: unknown): string {
+	if (typeof content === "string") return content;
+	if (!Array.isArray(content)) return "";
+	return content
+		.filter((part): part is { type: string; text?: string } => Boolean(part) && typeof part === "object" && (part as { type?: string }).type === "text")
+		.map((part) => part.text ?? "")
+		.join("");
+}
+
+// State for the loop turn currently being sent. While a fresh run is active,
+// the `context` hook trims the LLM payload back to its loop prompt; the
+// session transcript and UI keep the full history.
+interface FreshRun {
+	expectedPrompt: string;
+	/** Actual (post-expansion) prompt; set once before_agent_start confirms this run. */
+	prompt?: string;
+	createdAt: number;
+	taskId?: string;
+}
+
 export default function loopExtension(pi: ExtensionAPI) {
 	const tasks = new Map<string, LoopTask>();
 	let ctxRef: ExtensionContext | undefined;
 	let timer: ReturnType<typeof setInterval> | undefined;
 	let loopEnabled = false;
+	let freshRun: FreshRun | null = null;
+
+	function sendLoopPrompt(promptText: string, fresh: boolean, taskId?: string): void {
+		freshRun = fresh ? { expectedPrompt: promptText, createdAt: Date.now(), taskId } : null;
+		try {
+			pi.sendUserMessage(promptText, { expandPromptTemplates: true });
+		} catch (err) {
+			freshRun = null;
+			throw err;
+		}
+	}
 
 	function loopConfigPath(): string {
 		return join(getAgentDir(), "loop.json");
@@ -361,7 +406,7 @@ export default function loopExtension(pi: ExtensionAPI) {
 		pi.setActiveTools([...new Set([...active, ...desired])]);
 	}
 
-	function resolveMaintenancePrompt(): string {
+	function resolveMaintenancePrompt(fresh = false): string {
 		const cwd = ctxRef?.cwd ?? process.cwd();
 		const candidates = [join(cwd, ".pi", "loop.md"), join(getAgentDir(), "loop.md")];
 		for (const path of candidates) {
@@ -373,11 +418,11 @@ export default function loopExtension(pi: ExtensionAPI) {
 				}
 			}
 		}
-		return BUILTIN_MAINTENANCE_PROMPT;
+		return fresh ? BUILTIN_FRESH_MAINTENANCE_PROMPT : BUILTIN_MAINTENANCE_PROMPT;
 	}
 
 	function resolveFirePrompt(task: LoopTask): string {
-		return task.prompt === SENTINEL ? resolveMaintenancePrompt() : task.prompt;
+		return task.prompt === SENTINEL ? resolveMaintenancePrompt(task.fresh === true) : task.prompt;
 	}
 
 	function persist(): void {
@@ -444,7 +489,7 @@ export default function loopExtension(pi: ExtensionAPI) {
 			if (!ctxRef.isIdle()) return;
 			// Fire one per flush; the turn start flips isIdle and agent_settled re-flushes the rest.
 			try {
-				pi.sendUserMessage(resolveFirePrompt(task), { expandPromptTemplates: true });
+				sendLoopPrompt(resolveFirePrompt(task), task.fresh === true, task.id);
 			} catch {
 				return; // still streaming despite isIdle; retry next tick
 			}
@@ -693,7 +738,7 @@ export default function loopExtension(pi: ExtensionAPI) {
 			.map((t) => {
 				const schedule = t.kind === "interval" ? `${t.cron ?? ""} (every ${t.periodMs ? fmtDur(t.periodMs) : "?"})` : (t.cron ?? "wakeup");
 				const promptText = t.prompt === SENTINEL ? "(maintenance prompt)" : trunc(t.prompt, 80);
-				const suffix = t.recurring ? "" : " [one-time]";
+				const suffix = `${t.recurring ? "" : " [one-time]"}${t.fresh ? " [fresh]" : ""}`;
 				return `${t.id}  ${schedule}  next: ${fmtTime(t.nextFireAt)}${suffix}  ${promptText}`;
 			})
 			.join("\n");
@@ -723,7 +768,7 @@ export default function loopExtension(pi: ExtensionAPI) {
 			const text = formatTaskList();
 			return {
 				content: [{ type: "text" as const, text }],
-				details: { tasks: list.map((t) => ({ id: t.id, kind: t.kind, cron: t.cron, prompt: t.prompt, recurring: t.recurring, dynamic: t.dynamic, nextFireAt: t.nextFireAt })) },
+				details: { tasks: list.map((t) => ({ id: t.id, kind: t.kind, cron: t.cron, prompt: t.prompt, recurring: t.recurring, dynamic: t.dynamic, fresh: t.fresh === true, nextFireAt: t.nextFireAt })) },
 			};
 		},
 
@@ -815,6 +860,7 @@ export default function loopExtension(pi: ExtensionAPI) {
 				dynamic: true,
 				reason: params.reason,
 				noop: params.noop,
+				fresh: freshRun !== null,
 				nextFireAt: Date.now() + clamped * 1000,
 			});
 			addTask(task);
@@ -822,7 +868,7 @@ export default function loopExtension(pi: ExtensionAPI) {
 			const text = `Wakeup scheduled for ${fmtTime(task.nextFireAt)} (in ${clamped}s${wasClamped ? `, clamped from ${requested}s` : ""}). Reason: ${params.reason ?? ""}`.trim();
 			return {
 				content: [{ type: "text" as const, text }],
-				details: { id: task.id, scheduledFor: task.nextFireAt, clampedDelaySeconds: clamped, wasClamped, reason: params.reason, prompt: task.prompt },
+				details: { id: task.id, scheduledFor: task.nextFireAt, clampedDelaySeconds: clamped, wasClamped, reason: params.reason, prompt: task.prompt, fresh: task.fresh === true },
 			};
 		},
 
@@ -837,7 +883,7 @@ export default function loopExtension(pi: ExtensionAPI) {
 	// --- /loop command ------------------------------------------------------
 
 	pi.registerCommand("loop", {
-		description: "Usage: /loop [interval] [prompt]; /loop on|off toggles the toolset.",
+		description: "Usage: /loop [--fresh] [interval] [prompt]; /loop on|off toggles the toolset.",
 		handler: async (args, ctx) => {
 			ctxRef = ctx;
 			const trimmed = args.trim();
@@ -872,7 +918,7 @@ export default function loopExtension(pi: ExtensionAPI) {
 						`Loop tools: ${state}`,
 						`Scheduled tasks: ${tasks.size}`,
 						`Tools active: ${activeLoopTools.length > 0 ? activeLoopTools.join(", ") : "none"}`,
-						"Use /loop [interval] [prompt], /loop on|off to change.",
+						"Use /loop [--fresh] [interval] [prompt], /loop on|off to change.",
 					].join("\n"),
 					"info",
 				);
@@ -890,11 +936,15 @@ export default function loopExtension(pi: ExtensionAPI) {
 
 			const invocation = parseLoopArgs(args);
 
-			const runNow = (promptText: string) => {
-				pi.sendUserMessage(promptText, { expandPromptTemplates: true });
+			const runNow = (promptText: string, fresh: boolean) => {
+				sendLoopPrompt(promptText, fresh);
 			};
 			if (invocation.mode === "dynamic") {
-				runNow(invocation.prompt);
+				runNow(invocation.prompt, invocation.fresh);
+				return;
+			}
+			if (invocation.mode === "maintenance-dynamic") {
+				runNow(resolveMaintenancePrompt(invocation.fresh), invocation.fresh);
 				return;
 			}
 
@@ -911,13 +961,15 @@ export default function loopExtension(pi: ExtensionAPI) {
 				cron: invocation.interval.displayCron,
 				anchorMs: Date.now(),
 				periodMs: invocation.interval.periodMs,
+				fresh: invocation.fresh,
 			});
 			task.nextFireAt = nextIntervalSlot(task.anchorMs, task.periodMs, task.createdAt);
 			addTask(task);
 
 			const roundedNote = invocation.interval.roundedFrom ? `Rounded ${invocation.interval.roundedFrom} → ${fmtDur(invocation.interval.periodMs)}. ` : "";
-			ctx.ui.notify(`${roundedNote}Scheduled ${task.id} · every ${fmtDur(invocation.interval.periodMs)} · next ${fmtTime(task.nextFireAt)}`, "info");
-			runNow(invocation.mode === "fixed" ? invocation.prompt : resolveMaintenancePrompt());
+			const freshNote = invocation.fresh ? " · fresh" : "";
+			ctx.ui.notify(`${roundedNote}Scheduled ${task.id} · every ${fmtDur(invocation.interval.periodMs)}${freshNote} · next ${fmtTime(task.nextFireAt)}`, "info");
+			runNow(invocation.mode === "fixed" ? invocation.prompt : resolveMaintenancePrompt(invocation.fresh), invocation.fresh);
 		},
 	});
 
@@ -948,10 +1000,50 @@ export default function loopExtension(pi: ExtensionAPI) {
 		},
 	});
 
+	// --- fresh mode hooks ---------------------------------------------------
+
+	// Confirm which agent start belongs to the pending fresh loop turn and
+	// capture its post-expansion prompt text as the context boundary.
+	pi.on("before_agent_start", async (event) => {
+		const run = freshRun;
+		if (!run || run.prompt !== undefined) return;
+		const matches =
+			event.messageType === "user" &&
+			(event.prompt === run.expectedPrompt ||
+				event.prompt.includes(run.expectedPrompt) ||
+				(run.expectedPrompt.startsWith("/") && Date.now() - run.createdAt < 10_000));
+		if (!matches) {
+			freshRun = null;
+			return;
+		}
+		run.prompt = event.prompt;
+	});
+
+	// Only trim the LLM payload for fresh loop turns; session history/UI keep
+	// everything. Slice from the current loop prompt so the turn's own tool
+	// calls/results stay valid.
+	pi.on("context", async (event) => {
+		const run = freshRun;
+		if (!run?.prompt) return;
+		for (let i = event.messages.length - 1; i >= 0; i--) {
+			const message = event.messages[i];
+			if (message.role !== "user") continue;
+			if (messageText((message as { content?: unknown }).content) !== run.prompt) continue;
+			return i === 0 ? undefined : { messages: event.messages.slice(i) };
+		}
+	});
+
+	// Auto-compaction would send the whole session and defeat fresh mode's cost
+	// bound; manual /compact stays available.
+	pi.on("session_before_compact", async (event) => {
+		if (freshRun && event.reason !== "manual") return { cancel: true };
+	});
+
 	// --- lifecycle ----------------------------------------------------------
 
 	pi.on("session_start", async (event, ctx) => {
 		ctxRef = ctx;
+		freshRun = null;
 		const loaded = loadLoopConfig();
 		loopEnabled = loaded.enabled;
 		if (loaded.parseError) {
@@ -965,10 +1057,12 @@ export default function loopExtension(pi: ExtensionAPI) {
 
 	pi.on("agent_settled", async (_event, ctx) => {
 		ctxRef = ctx;
+		freshRun = null;
 		flushDue();
 	});
 
 	pi.on("session_shutdown", async () => {
+		freshRun = null;
 		if (timer) {
 			clearInterval(timer);
 			timer = undefined;
